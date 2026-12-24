@@ -570,6 +570,212 @@ class TestAimAnalyzer(unittest.TestCase):
         self.assertFalse(ev.context.in_home_position)
         self.assertGreater(ev.context.hand_x or 0.0, x_before + 0.10)
 
+    def test_batch_a_regressions(self) -> None:
+        """Batch A 回帰テスト: query_events最新取得・VALORANTバースト＆相殺停止・スキャナー回復・API防御。"""
+        from unittest.mock import patch
+        from aim_analyzer.models import (
+            EventContext,
+            EventMeta,
+            EventOutcome,
+            InputMetrics,
+            UnifiedAimEvent,
+        )
+        from aim_analyzer.parsers.kovaaks_scanner import scan_kovaaks_stats_folder
+        from aim_analyzer.parsers.valorant_video import analyze_valorant_key_sync
+
+        # 1) query_events が最新 limit 件を時系列昇順で返し、run_id / start_ms..end_ms で絞り込めること
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = AimDatabase(Path(tmpdir) / "q_test.db")
+            evs = [
+                UnifiedAimEvent(
+                    event_id=f"e_{i:05d}",
+                    source="aim_trainer",
+                    meta=EventMeta(session_id="s1", timestamp_ms=i, elapsed_min=0.0),
+                    input_metrics=InputMetrics(),
+                    context=EventContext(scenario="sc1"),
+                    outcome=EventOutcome(hit=True),
+                )
+                for i in range(5005)
+            ]
+            db.insert_events(evs, run_id="run_all")
+            got = db.query_events(limit=5000)
+            self.assertEqual(len(got), 5000)
+            self.assertEqual(got[0]["timestamp_ms"], 5)
+            self.assertEqual(got[-1]["timestamp_ms"], 5004)
+            ranged = db.query_events(start_ms=0, end_ms=9, limit=100)
+            self.assertEqual([e["timestamp_ms"] for e in ranged], list(range(10)))
+
+        # 2) VALORANT バースト判定（直前射撃差分）＆ A/D同時押しカウンターストレイフ
+        val_burst = [
+            {"t": 0, "type": "click", "btn": "left", "state": "down"},
+            {"t": 300, "type": "click", "btn": "left", "state": "down"},
+            {"t": 600, "type": "click", "btn": "left", "state": "down"},
+            {"t": 900, "type": "click", "btn": "left", "state": "down"},
+        ]
+        res1 = analyze_valorant_key_sync(val_burst, burst_gap_ms=350)
+        self.assertEqual(res1["burst_count"], 1)
+        val_burst.append({"t": 1300, "type": "click", "btn": "left", "state": "down"})
+        res2 = analyze_valorant_key_sync(val_burst, burst_gap_ms=350)
+        self.assertEqual(res2["burst_count"], 2)
+
+        val_counter = [
+            {"t": 900, "type": "key", "key": "A", "state": "down"},
+            {"t": 1000, "type": "key", "key": "D", "state": "down"},
+            {"t": 1060, "type": "click", "btn": "left", "state": "down"},
+            {"t": 1100, "type": "key", "key": "A", "state": "up"},
+            {"t": 1100, "type": "key", "key": "D", "state": "up"},
+        ]
+        res_cs = analyze_valorant_key_sync(val_counter)
+        self.assertEqual(res_cs["moving_shot_rate_pct"], 0.0)
+        self.assertAlmostEqual(res_cs["median_stop_to_shot_ms"] or 0.0, 60.0)
+
+        # 3) スキャナー回復性（イベント生成失敗時にランが不完全登録されず次回リトライで成功すること）
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            stats_dir = tmp / "stats"
+            raw_dir = tmp / "raw"
+            stats_dir.mkdir()
+            raw_dir.mkdir()
+            csv_p = stats_dir / "1wall 6targets small - Challenge - 2026.12.24-22.00.30 Stats.csv"
+            csv_p.write_text(
+                "Kill #,Timestamp,Bot,Weapon,TTK,Shots,Hits,Accuracy\n"
+                "1,00:00:01.000,bot,gun,0.4,1,1,1.0\n\n"
+                "Kills:,1\nFight Time:,30.0\nScore:,100.0\nScenario:,1wall 6targets small\n",
+                encoding="utf-8",
+            )
+            # 書き込み直後のCSVは min_file_age_sec > 0 でスキップされること
+            db = AimDatabase(tmp / "scan_rec.db")
+            s_skip = scan_kovaaks_stats_folder(stats_dir, db=db, raw_log_dir=raw_dir, min_file_age_sec=60.0)
+            self.assertEqual(s_skip.imported_runs, 0)
+
+            # 1回目: upsert_run_with_events 前に例外が起きても runs に残らない
+            with patch(
+                "aim_analyzer.parsers.kovaaks_scanner._find_matching_raw_samples",
+                return_value=("s_err", [{"t": 1, "type": "move", "dx": 5, "dy": 0}]),
+            ), patch(
+                "aim_analyzer.parsers.kovaaks_scanner.build_unified_events",
+                side_effect=RuntimeError("boom"),
+            ):
+                s_err = scan_kovaaks_stats_folder(stats_dir, db=db, raw_log_dir=raw_dir)
+                self.assertEqual(s_err.imported_runs, 0)
+                self.assertEqual(len(db.list_runs()), 0)
+
+            # 2回目: 正常化すれば次回スキャンで回復して取り込まれる
+            s_ok = scan_kovaaks_stats_folder(stats_dir, db=db, raw_log_dir=raw_dir)
+            self.assertEqual(s_ok.imported_runs, 1)
+            self.assertEqual(len(db.list_runs()), 1)
+
+        # 4) API防御境界（Host / Origin 検証 ＆ session_id パスサニタイズ）
+        from fastapi.testclient import TestClient
+        from aim_analyzer.web.app import app as fastapi_app
+
+        client = TestClient(fastapi_app)
+        r_bad_host = client.get("/api/settings", headers={"host": "evil.example:8000"})
+        self.assertEqual(r_bad_host.status_code, 403)
+        r_bad_origin = client.post(
+            "/api/settings",
+            json={"smoothing_method": "savgol"},
+            headers={"origin": "https://evil.example"},
+        )
+        self.assertEqual(r_bad_origin.status_code, 403)
+        r_ok_origin = client.get("/api/settings", headers={"host": "127.0.0.1:8000"})
+        self.assertEqual(r_ok_origin.status_code, 200)
+
+    def test_batch_b_regressions(self) -> None:
+        """Batch B 回帰テスト: ラン単位Cohen's d・異シナリオ正規化・純変位オーバーシュート・1対1キル突合・トラッキング窓非重複。"""
+        import numpy as np
+        from aim_analyzer.analysis.metrics import build_unified_events, compute_9_metrics
+        from aim_analyzer.analysis.segmentation import AimSegment, segment_raw_input
+        from aim_analyzer.parsers.kovaaks import KovaaksKillRow, KovaaksParsedRun
+
+        # 1) ラン単位 Cohen's d: 2ラン×50イベントでは疑似反復せず ready=False
+        evs_2runs = [
+            {
+                "event_id": f"r{r}_{i}",
+                "run_id": f"run_{r}",
+                "scenario": "sc_a",
+                "timestamp_ms": 1000 + r * 10000 + i,
+                "run_score": 100.0 if r == 0 else 200.0,
+                "path_efficiency": 0.8 if r == 0 else 0.95,
+            }
+            for r in range(2)
+            for i in range(50)
+        ]
+        res_2 = compute_good_vs_bad_factors(evs_2runs, mode="recent_50")
+        self.assertFalse(res_2["ready"])
+
+        # 2) 異シナリオ混在の recent_50 でもシナリオ内正規化されること
+        evs_multi = []
+        for sc_idx, (sc_name, base_score) in enumerate([("sc_small", 100.0), ("sc_big", 1000.0)]):
+            for r in range(6):
+                evs_multi.append(
+                    {
+                        "event_id": f"{sc_name}_{r}",
+                        "run_id": f"{sc_name}_r{r}",
+                        "scenario": sc_name,
+                        "timestamp_ms": 10000 + r * 1000 + sc_idx,
+                        "run_score": base_score + r * (base_score * 0.1),
+                        "path_efficiency": 0.70 + r * 0.05,
+                    }
+                )
+        res_multi = compute_good_vs_bad_factors(evs_multi, mode="recent_50")
+        self.assertTrue(res_multi["ready"])
+        self.assertEqual(res_multi["unit_level"], "run")
+        pe_row = next(r for r in res_multi["ranking"] if r["key"] == "path_efficiency")
+        self.assertGreater(pe_row["good_mean"], pe_row["bad_mean"])
+
+        # 3) オーバー/アンダーシュートが純変位ベースであること（初動+100 -> -10 -> +5 => 純変位 -5）
+        n = 40
+        t_arr = np.arange(n, dtype=np.float64)
+        x_arr = np.zeros(n, dtype=np.float64)
+        x_arr[:20] = np.linspace(0.0, 100.0, 20)
+        x_arr[20:30] = np.linspace(100.0, 90.0, 10)
+        x_arr[30:] = np.linspace(90.0, 95.0, 10)
+        y_arr = np.zeros(n, dtype=np.float64)
+        vx_arr = np.gradient(x_arr, 0.001)
+        vy_arr = np.zeros(n, dtype=np.float64)
+        seg = AimSegment(
+            start_ts_ms=0, shot_ts_ms=39, end_ts_ms=39,
+            t_ms=t_arr, x=x_arr, y=y_arr, vx=vx_arr, vy=vy_arr,
+            speed=np.abs(vx_arr), ax=np.zeros(n), ay=np.zeros(n), jx=np.zeros(n), jy=np.zeros(n),
+            peak_idx=10, ballistic_end_idx=19, shot_idx=39, is_tracking=False,
+        )
+        m, _ = compute_9_metrics(seg)
+        self.assertAlmostEqual(m.overshoot_px, 5.0, delta=0.1)
+        self.assertEqual(m.undershoot_px, 0.0)
+
+        # 4) 1対1キル突合: 1キルの近傍で2発撃っても1発のみ hit=True
+        raw_2shots = []
+        for t in range(1000, 1400, 5):
+            raw_2shots.append({"t": t, "type": "move", "dx": 4, "dy": 0})
+        raw_2shots.append({"t": 1200, "type": "click", "btn": "left", "state": "down"})
+        raw_2shots.append({"t": 1220, "type": "click", "btn": "left", "state": "up"})
+        raw_2shots.append({"t": 1350, "type": "click", "btn": "left", "state": "down"})
+        raw_2shots.append({"t": 1370, "type": "click", "btn": "left", "state": "up"})
+        krun = KovaaksParsedRun(
+            run_id="r_1to1",
+            scenario="1wall 6targets small",
+            started_at_ms=1000,
+            duration_sec=10.0,
+            score=100.0,
+            kills=1,
+            accuracy=0.5,
+            avg_ttk_ms=200.0,
+            csv_path="dummy.csv",
+            kill_rows=[KovaaksKillRow(kill_num=1, timestamp_sec=0.2, bot="b", weapon="w", ttk_ms=200.0, shots=1, hits=1, accuracy=1.0)],
+        )
+        evs_k = build_unified_events(raw_2shots, "s1", 1000, "1wall 6targets small", kovaaks_run=krun)
+        self.assertEqual(len(evs_k), 2)
+        self.assertEqual(sum(1 for e in evs_k if e.outcome.hit is True), 1)
+        self.assertEqual(sum(1 for e in evs_k if e.outcome.hit is False), 1)
+
+        # 5) トラッキング固定窓へのフォールバック時はクリック由来と混在せず全件 is_tracking=True
+        raw_tr = [{"t": 1000 + i * 10, "type": "move", "dx": 6, "dy": 1} for i in range(200)]
+        raw_tr.append({"t": 1500, "type": "click", "btn": "left", "state": "down"})
+        segs_tr = segment_raw_input(raw_tr)
+        self.assertGreaterEqual(len(segs_tr), 2)
+        self.assertTrue(all(s.is_tracking for s in segs_tr))
+
 
 if __name__ == "__main__":
     unittest.main()

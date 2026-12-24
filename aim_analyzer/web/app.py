@@ -12,8 +12,10 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response
+from urllib.parse import urlparse
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -50,7 +52,7 @@ from aim_analyzer.logger.handcam import (
     list_available_cameras,
 )
 from aim_analyzer.logger.process_watcher import ProcessAutoRecorder
-from aim_analyzer.logger.raw_input import compress_old_raw_logs, load_raw_jsonl
+from aim_analyzer.logger.raw_io import compress_old_raw_logs, load_raw_jsonl
 from aim_analyzer.models import ConditionTags, SessionRecord
 from aim_analyzer.parsers.kovaaks import match_raw_log_to_run, parse_kovaaks_csv
 from aim_analyzer.parsers.kovaaks_scanner import KovaaksFolderWatcher
@@ -67,6 +69,56 @@ app = FastAPI(
     title="AIM自己分析＆好調要因特定ツール",
     version="0.3.0",
 )
+
+_ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_\-]")
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._\-]")
+
+
+def _extract_hostname(host_or_url: str, is_url: bool = False) -> str:
+    if is_url:
+        return (urlparse(host_or_url).hostname or "").lower()
+    h = host_or_url.strip().lower()
+    if h.startswith("["):
+        return h.split("]", 1)[0].lstrip("[")
+    return h.split(":", 1)[0]
+
+
+def _safe_id(val: str, default: str = "unknown") -> str:
+    cleaned = _SAFE_ID_RE.sub("_", (val or "").strip())[:80]
+    return cleaned or default
+
+
+def _safe_filename(name: Optional[str], default: str) -> str:
+    base = Path(name or "").name
+    cleaned = _SAFE_FILENAME_RE.sub("_", base)[:120].lstrip(".")
+    return cleaned or default
+
+
+def _ensure_within_dir(target: Path, base_dir: Path) -> Path:
+    resolved_base = base_dir.resolve()
+    resolved_target = target.resolve()
+    if not resolved_target.is_relative_to(resolved_base):
+        raise HTTPException(status_code=400, detail="許可されていないファイルパスです")
+    return resolved_target
+
+
+@app.middleware("http")
+async def _local_security_middleware(request: Request, call_next):
+    """ローカル専用サーバーの DNS Rebinding / CSRF 防御ミドルウェア。"""
+    host_header = request.headers.get("host", "")
+    if host_header and _extract_hostname(host_header) not in _ALLOWED_LOCAL_HOSTS:
+        return JSONResponse(status_code=403, content={"detail": "Forbidden host"})
+
+    if request.method in ("POST", "PUT", "DELETE", "PATCH"):
+        origin = request.headers.get("origin")
+        referer = request.headers.get("referer")
+        if origin and _extract_hostname(origin, is_url=True) not in _ALLOWED_LOCAL_HOSTS:
+            return JSONResponse(status_code=403, content={"detail": "Forbidden origin"})
+        if not origin and referer and _extract_hostname(referer, is_url=True) not in _ALLOWED_LOCAL_HOSTS:
+            return JSONResponse(status_code=403, content={"detail": "Forbidden referer"})
+
+    return await call_next(request)
 
 db = AimDatabase()
 handcam = HandCamTracker()
@@ -235,24 +287,39 @@ def get_dashboard(
     src_filter = source if source and source != "ALL" else None
     sess_filter = session_id if session_id and session_id != "ALL" else None
     dt_filter = date_filter.strip() if date_filter and date_filter != "ALL" else None
+    start_ms: Optional[int] = None
+    end_ms: Optional[int] = None
+    if dt_filter:
+        try:
+            d0 = datetime.strptime(dt_filter, "%Y-%m-%d")
+            start_ms = int(d0.timestamp() * 1000)
+            end_ms = start_ms + 24 * 3600 * 1000 - 1
+        except ValueError:
+            dt_filter = None
 
     events = db.query_events(
-        scenario=sc_filter, source=src_filter, session_id=sess_filter, limit=5000
+        scenario=sc_filter,
+        source=src_filter,
+        session_id=sess_filter,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        limit=5000,
     )
-    runs = db.list_runs(scenario=sc_filter, source=src_filter, limit=2000)
-    # ヒートマップ自体は日付フィルタ前の全ランから生成（別の日付へすぐ切り替えられるように）
-    all_runs_for_heatmap = db.list_runs(limit=2000) if sc_filter else runs
-    daily_heatmap = compute_daily_heatmap(all_runs_for_heatmap)
+    if run_id and not any(e.get("run_id") == run_id for e in events):
+        extra_evs = db.query_events(run_id=run_id, limit=2000)
+        if extra_evs:
+            events = sorted(events + extra_evs, key=lambda e: int(e["timestamp_ms"]))
 
-    if dt_filter:
-        runs = [
-            r for r in runs
-            if datetime.fromtimestamp(int(r["started_at_ms"]) / 1000.0).strftime("%Y-%m-%d") == dt_filter
-        ]
-        events = [
-            e for e in events
-            if datetime.fromtimestamp(int(e["timestamp_ms"]) / 1000.0).strftime("%Y-%m-%d") == dt_filter
-        ]
+    runs = db.list_runs(
+        scenario=sc_filter,
+        source=src_filter,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        limit=2000,
+    )
+    # ヒートマップ自体は日付フィルタ前の全ランから生成（別の日付へすぐ切り替えられるように）
+    all_runs_for_heatmap = db.list_runs(limit=2000) if (sc_filter or dt_filter) else runs
+    daily_heatmap = compute_daily_heatmap(all_runs_for_heatmap)
     sessions = db.list_sessions(limit=50)
     scenarios = db.list_scenarios()
     for sc in scenarios:
@@ -726,14 +793,18 @@ async def import_kovaaks(
     """KovaaK's Stats CSV と（任意の）Raw Input JSONL をアップロードして解析・DB登録する。"""
     ensure_data_dirs()
     with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_csv = Path(tmpdir) / (csv_file.filename or "kovaaks_stats.csv")
+        tmp_root = Path(tmpdir)
+        tmp_csv = _ensure_within_dir(
+            tmp_root / _safe_filename(csv_file.filename, "kovaaks_stats.csv"),
+            tmp_root,
+        )
         with tmp_csv.open("wb") as f:
             shutil.copyfileobj(csv_file.file, f)
 
         parsed_run = parse_kovaaks_csv(tmp_csv)
 
         # セッション解決
-        sid = session_id or f"sess_import_{time.strftime('%Y%m%d_%H%M%S')}"
+        sid = _safe_id(session_id, f"sess_import_{time.strftime('%Y%m%d_%H%M%S')}") if session_id else f"sess_import_{time.strftime('%Y%m%d_%H%M%S')}"
         existing_sess = db.get_session(sid)
         if existing_sess:
             sess_start = int(existing_sess["started_at_ms"])
@@ -758,7 +829,8 @@ async def import_kovaaks(
         inserted_events = 0
         raw_samples: list[dict[str, Any]] = []
         if raw_log_file is not None:
-            saved_raw = RAW_LOG_DIR / f"{sid}_{raw_log_file.filename or 'raw.jsonl'}"
+            safe_raw_name = _safe_filename(raw_log_file.filename, "raw.jsonl")
+            saved_raw = _ensure_within_dir(RAW_LOG_DIR / f"{sid}_{safe_raw_name}", RAW_LOG_DIR)
             with saved_raw.open("wb") as f:
                 shutil.copyfileobj(raw_log_file.file, f)
             all_samples = load_raw_jsonl(saved_raw)
@@ -862,8 +934,9 @@ def api_handcam_ingest(payload: HandCamIngestRequest) -> dict[str, Any]:
     if not payload.samples:
         return {"status": "ok", "saved": 0}
     HANDCAM_LOG_DIR.mkdir(parents=True, exist_ok=True)
-    sid = payload.session_id or recorder.active_session_id or f"sess_handcam_{time.strftime('%Y%m%d')}"
-    out_path = HANDCAM_LOG_DIR / f"{sid}.jsonl"
+    raw_sid = payload.session_id or recorder.active_session_id or f"sess_handcam_{time.strftime('%Y%m%d')}"
+    sid = _safe_id(raw_sid, f"sess_handcam_{time.strftime('%Y%m%d')}")
+    out_path = _ensure_within_dir(HANDCAM_LOG_DIR / f"{sid}.jsonl", HANDCAM_LOG_DIR)
     lines = [json.dumps(s, separators=(",", ":")) for s in payload.samples]
     with out_path.open("a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")

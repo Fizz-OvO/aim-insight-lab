@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from typing import Any
 
@@ -220,6 +221,8 @@ def segment_raw_input(
     if not moves:
         return []
 
+    move_ts = [int(m["t"]) for m in moves]
+
     on_shot_win = int(cfg["on_shot_window_ms"])
     max_lookback = int(cfg["max_event_lookback_ms"])
     min_dist = float(cfg["min_event_distance_px"])
@@ -240,7 +243,9 @@ def segment_raw_input(
             window_start = max(prev_shot_end, shot_ts - max_lookback)
             window_end = shot_ts + on_shot_win
 
-            sub_moves = [m for m in moves if window_start <= m["t"] <= window_end]
+            i0 = bisect_left(move_ts, window_start)
+            i1 = bisect_right(move_ts, window_end)
+            sub_moves = moves[i0:i1]
             if len(sub_moves) < 2:
                 prev_shot_end = shot_ts + on_shot_win
                 continue
@@ -318,13 +323,17 @@ def segment_raw_input(
             prev_shot_end = shot_ts + on_shot_win
 
     # 2) トラッキング系シナリオ（クリックが極端に少ない場合）の固定窓セグメント化
+    #    クリック由来イベントと時間重複しないよう、固定窓モードへ排他切替する
     if len(segments) < 3:
+        tracking_segments: list[AimSegment] = []
         first_t = int(moves[0]["t"])
         last_t = int(moves[-1]["t"])
         win_ms = 800
         cursor = first_t
         while cursor + win_ms <= last_t:
-            sub = [m for m in moves if cursor <= m["t"] <= cursor + win_ms]
+            i0 = bisect_left(move_ts, cursor)
+            i1 = bisect_right(move_ts, cursor + win_ms)
+            sub = moves[i0:i1]
             if len(sub) >= 10:
                 t_ms, x, y, vx, vy, speed, ax, ay, jx, jy = _resample_moves_1ms(
                     sub,
@@ -341,7 +350,7 @@ def segment_raw_input(
                     peak_idx, bal_end_idx = _find_ballistic_end(
                         x, y, vx, vy, speed, shot_idx, bal_ratio
                     )
-                    segments.append(
+                    tracking_segments.append(
                         AimSegment(
                             start_ts_ms=cursor,
                             shot_ts_ms=cursor + win_ms,
@@ -363,5 +372,7 @@ def segment_raw_input(
                         )
                     )
             cursor += win_ms
+        if tracking_segments:
+            segments = tracking_segments
 
     return segments

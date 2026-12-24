@@ -1,6 +1,13 @@
 // AIM Insight Lab Phase 2 フロントエンドコントローラ
 
 const $ = (id) => document.getElementById(id);
+const esc = (v) =>
+  String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 
 // チャートインスタンス
 let latestMetricChart = null;
@@ -642,7 +649,7 @@ function renderRecentRuns(runs) {
     }
     tr.innerHTML = `
       <td>${dt}</td>
-      <td>${r.scenario}</td>
+      <td>${esc(r.scenario)}</td>
       <td><strong>${r.score}</strong></td>
       <td>${r.accuracy != null ? r.accuracy + "%" : "-"}</td>
       <td>${r.avg_ttk_ms != null ? r.avg_ttk_ms + "ms" : "-"}</td>
@@ -928,7 +935,7 @@ function renderFatigue(fatigue) {
           <table class="data-table">
             <thead><tr><th>値</th><th>スコア</th><th>微調整</th><th>ブレ</th></tr></thead>
             <tbody>
-              ${rows.length ? rows.map((r) => `<tr><td>${r.tag_value}</td><td>${r.avg_score ?? "-"}</td><td>${r.avg_micro_ms ?? "-"}ms</td><td>${r.avg_on_shot_drift_px ?? "-"}px</td></tr>`).join("") : '<tr><td colspan="4" class="muted-text">-</td></tr>'}
+              ${rows.length ? rows.map((r) => `<tr><td>${esc(r.tag_value)}</td><td>${r.avg_score ?? "-"}</td><td>${r.avg_micro_ms ?? "-"}ms</td><td>${r.avg_on_shot_drift_px ?? "-"}px</td></tr>`).join("") : '<tr><td colspan="4" class="muted-text">-</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -955,7 +962,7 @@ function renderSettingsComparison(sc) {
             <table class="data-table">
               <thead><tr><th>設定</th><th>ラン</th><th>命中率</th><th>平均TTK</th><th>オーバー</th></tr></thead>
               <tbody>
-                ${rows.length ? rows.map((r) => `<tr><td><strong>${r.setting}</strong></td><td>${r.run_count}</td><td>${r.avg_accuracy != null ? r.avg_accuracy + "%" : "-"}</td><td>${r.avg_ttk_ms != null ? r.avg_ttk_ms + "ms" : "-"}</td><td>${r.avg_overshoot_pct != null ? r.avg_overshoot_pct + "%" : "-"}</td></tr>`).join("") : '<tr><td colspan="5" class="muted-text">-</td></tr>'}
+                ${rows.length ? rows.map((r) => `<tr><td><strong>${esc(r.setting)}</strong></td><td>${r.run_count}</td><td>${r.avg_accuracy != null ? r.avg_accuracy + "%" : "-"}</td><td>${r.avg_ttk_ms != null ? r.avg_ttk_ms + "ms" : "-"}</td><td>${r.avg_overshoot_pct != null ? r.avg_overshoot_pct + "%" : "-"}</td></tr>`).join("") : '<tr><td colspan="5" class="muted-text">-</td></tr>'}
               </tbody>
             </table>
           </div>
@@ -1170,12 +1177,15 @@ function renderMilestonesList(milestones) {
       const d = new Date(m.date_ms).toISOString().slice(0, 10);
       return `
         <div style="display:flex;justify-content:space-between;align-items:center;background:var(--surface-2);padding:5px 8px;border-radius:6px;font-size:0.76rem;">
-          <span><strong>${d}</strong> [${m.category}] ${m.label}</span>
-          <button class="btn-icon-xs" onclick="deleteMilestone('${m.milestone_id}')" title="削除">✕</button>
+          <span><strong>${esc(d)}</strong> [${esc(m.category)}] ${esc(m.label)}</span>
+          <button class="btn-icon-xs" data-del-mid="${esc(m.milestone_id)}" title="削除">✕</button>
         </div>
       `;
     })
     .join("");
+  el.querySelectorAll("[data-del-mid]").forEach((btn) => {
+    btn.addEventListener("click", () => window.deleteMilestone(btn.dataset.delMid));
+  });
 }
 
 window.deleteMilestone = async function (mid) {
@@ -1243,7 +1253,7 @@ function renderTrajectoryAndWave(ev) {
   const jerkVal = ev.jerk_rms_deg != null ? `${ev.jerk_rms_deg} deg/s³` : `${ev.jerk_rms}`;
   const dynDrift = ev.on_shot_drift_dynamic != null ? ` / 動的ブレ: <b>${ev.on_shot_drift_dynamic}</b>` : "";
   $("selectedEventMetrics").innerHTML = `
-    <strong>${ev.event_id}</strong>（${ev.scenario} / ${ev.elapsed_min}分）<br/>
+    <strong>${esc(ev.event_id)}</strong>（${esc(ev.scenario)} / ${ev.elapsed_min}分）<br/>
     直線率: <b>${ev.path_efficiency}</b> ｜ オーバー: <b>${ev.overshoot_px}px</b> ｜
     微調整: <b>${ev.micro_correction_ms}ms</b> (往復${ev.reversal_count}) ｜
     Jerk: <b>${jerkVal}</b> ｜ 静的ブレ: <b>${ev.on_shot_drift_px}px</b>${dynDrift} ｜

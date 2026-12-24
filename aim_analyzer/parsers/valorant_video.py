@@ -43,11 +43,14 @@ def analyze_valorant_key_sync(
     if not shots:
         return {"ready": False, "burst_count": 0, "bursts": []}
 
-    # 350ms以上空いた射撃を新規バーストの「初弾」とする
+    # 直前射撃から burst_gap_ms 以上空いた射撃だけを新規バーストの「初弾」とする
     first_shots: list[dict[str, Any]] = []
+    prev_shot_t: Optional[int] = None
     for sh in shots:
-        if not first_shots or int(sh["t"]) - int(first_shots[-1]["t"]) >= burst_gap_ms:
+        cur_t = int(sh["t"])
+        if prev_shot_t is None or (cur_t - prev_shot_t) >= burst_gap_ms:
             first_shots.append(sh)
+        prev_shot_t = cur_t
 
     key_events = [s for s in sorted_samples if s.get("type") == "key"]
     move_keys = {"W", "A", "S", "D"}
@@ -93,7 +96,10 @@ def analyze_valorant_key_sync(
             else:
                 break
 
-        is_moving_at_shot = any(k in pressed for k in move_keys)
+        # A/D や W/S の同時押し（カウンターストレイフによる速度相殺）は移動中とみなさない
+        moving_x = ("A" in pressed) != ("D" in pressed)
+        moving_y = ("W" in pressed) != ("S" in pressed)
+        is_moving_at_shot = moving_x or moving_y
         stop_to_shot_ms: Optional[int] = None
         if is_moving_at_shot:
             moving_shot_count += 1

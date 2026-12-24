@@ -131,12 +131,14 @@ def compute_9_metrics(
     overshoot_px = 0.0
     undershoot_px = 0.0
     if shot_idx > bal_idx:
-        # 微調整区間の各ステップを初動主軸へ射影
-        micro_dx = np.diff(x_pre[bal_idx : shot_idx + 1])
-        micro_dy = np.diff(y_pre[bal_idx : shot_idx + 1])
-        proj_steps = micro_dx * ux + micro_dy * uy
-        overshoot_px = float(np.sum(np.abs(proj_steps[proj_steps < 0.0])))
-        undershoot_px = float(np.sum(proj_steps[proj_steps > 0.0]))
+        # 初動終了点から射撃点までの純変位を初動主軸へ射影（往復量は reversal_count で別途評価）
+        net_micro_dx = float(x_pre[shot_idx] - x_pre[bal_idx])
+        net_micro_dy = float(y_pre[shot_idx] - y_pre[bal_idx])
+        net_proj = net_micro_dx * ux + net_micro_dy * uy
+        if net_proj < 0.0:
+            overshoot_px = abs(net_proj)
+        elif net_proj > 0.0:
+            undershoot_px = net_proj
 
     denom_dist = max(bal_dist, straight_dist, 1.0)
     overshoot_ratio = overshoot_px / denom_dist
@@ -420,8 +422,10 @@ def build_unified_events(
     cond_tags = tags or ConditionTags()
     events: list[UnifiedAimEvent] = []
 
-    # KovaaK's のキル行がある場合、タイムスタンプ近傍で命中・TTKを紐付け
+    # KovaaK's のキル行がある場合、タイムスタンプ近傍で1対1消費しつつ命中・TTKを紐付け
     kill_rows = kovaaks_run.kill_rows if kovaaks_run else []
+    used_kill_indices: set[int] = set()
+    kill_match_tol_sec = 0.6 if is_hold_fire else 0.25
 
     for idx, seg in enumerate(segments):
         metrics, trajectory = compute_9_metrics(
@@ -443,8 +447,18 @@ def build_unified_events(
             # KovaaK's の kill timestamp が壁時計秒（例: 16:41:26 = 60086s）の場合は先頭基準で相対化
             first_k_sec = kill_rows[0].timestamp_sec
             base_offset = first_k_sec if first_k_sec > 3600.0 else 0.0
-            nearest = min(kill_rows, key=lambda k: abs((k.timestamp_sec - base_offset) - rel_sec))
-            if abs((nearest.timestamp_sec - base_offset) - rel_sec) <= 0.6:
+            best_ki: Optional[int] = None
+            best_diff = kill_match_tol_sec + 1.0
+            for ki, kr in enumerate(kill_rows):
+                if ki in used_kill_indices:
+                    continue
+                d = abs((kr.timestamp_sec - base_offset) - rel_sec)
+                if d < best_diff:
+                    best_diff = d
+                    best_ki = ki
+            if best_ki is not None and best_diff <= kill_match_tol_sec:
+                used_kill_indices.add(best_ki)
+                nearest = kill_rows[best_ki]
                 event_accuracy = round(float(nearest.accuracy), 4)
                 hit = nearest.accuracy >= 0.99 if nearest.shots > 0 else (nearest.hits > 0)
                 ttk_ms = nearest.ttk_ms

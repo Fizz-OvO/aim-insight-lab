@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import ctypes.wintypes as wt
-import gzip
 import json
 import sys
 import threading
@@ -13,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from aim_analyzer.config import RAW_LOG_DIR, TRACKED_VIRTUAL_KEYS, ensure_data_dirs
+from aim_analyzer.logger.raw_io import compress_old_raw_logs, load_raw_jsonl
 
 # Win32 定数
 WM_INPUT = 0x00FF
@@ -34,96 +33,89 @@ RI_MOUSE_MIDDLE_BUTTON_UP = 0x0020
 # キーボードフラグ
 RI_KEY_BREAK = 0x0001  # キー離上
 
+if sys.platform == "win32":
+    import ctypes.wintypes as wt
 
-class RAWINPUTDEVICE(ctypes.Structure):
-    _fields_ = [
-        ("usUsagePage", wt.USHORT),
-        ("usUsage", wt.USHORT),
-        ("dwFlags", wt.DWORD),
-        ("hwndTarget", wt.HWND),
-    ]
+    class RAWINPUTDEVICE(ctypes.Structure):
+        _fields_ = [
+            ("usUsagePage", wt.USHORT),
+            ("usUsage", wt.USHORT),
+            ("dwFlags", wt.DWORD),
+            ("hwndTarget", wt.HWND),
+        ]
 
+    class RAWINPUTHEADER(ctypes.Structure):
+        _fields_ = [
+            ("dwType", wt.DWORD),
+            ("dwSize", wt.DWORD),
+            ("hDevice", wt.HANDLE),
+            ("wParam", wt.WPARAM),
+        ]
 
-class RAWINPUTHEADER(ctypes.Structure):
-    _fields_ = [
-        ("dwType", wt.DWORD),
-        ("dwSize", wt.DWORD),
-        ("hDevice", wt.HANDLE),
-        ("wParam", wt.WPARAM),
-    ]
+    class _RAWMOUSE_BUTTONS(ctypes.Structure):
+        _fields_ = [
+            ("usButtonFlags", wt.USHORT),
+            ("usButtonData", wt.USHORT),
+        ]
 
+    class _RAWMOUSE_UNION(ctypes.Union):
+        _fields_ = [
+            ("ulButtons", wt.ULONG),
+            ("buttons", _RAWMOUSE_BUTTONS),
+        ]
 
-class _RAWMOUSE_BUTTONS(ctypes.Structure):
-    _fields_ = [
-        ("usButtonFlags", wt.USHORT),
-        ("usButtonData", wt.USHORT),
-    ]
+    class RAWMOUSE(ctypes.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [
+            ("usFlags", wt.USHORT),
+            ("u", _RAWMOUSE_UNION),
+            ("ulRawButtons", wt.ULONG),
+            ("lLastX", wt.LONG),
+            ("lLastY", wt.LONG),
+            ("ulExtraInformation", wt.ULONG),
+        ]
 
+    class RAWKEYBOARD(ctypes.Structure):
+        _fields_ = [
+            ("MakeCode", wt.USHORT),
+            ("Flags", wt.USHORT),
+            ("Reserved", wt.USHORT),
+            ("VKey", wt.USHORT),
+            ("Message", wt.UINT),
+            ("ExtraInformation", wt.ULONG),
+        ]
 
-class _RAWMOUSE_UNION(ctypes.Union):
-    _fields_ = [
-        ("ulButtons", wt.ULONG),
-        ("buttons", _RAWMOUSE_BUTTONS),
-    ]
+    class _RAWINPUT_DATA(ctypes.Union):
+        _fields_ = [
+            ("mouse", RAWMOUSE),
+            ("keyboard", RAWKEYBOARD),
+        ]
 
+    class RAWINPUT(ctypes.Structure):
+        _fields_ = [
+            ("header", RAWINPUTHEADER),
+            ("data", _RAWINPUT_DATA),
+        ]
 
-class RAWMOUSE(ctypes.Structure):
-    _anonymous_ = ("u",)
-    _fields_ = [
-        ("usFlags", wt.USHORT),
-        ("u", _RAWMOUSE_UNION),
-        ("ulRawButtons", wt.ULONG),
-        ("lLastX", wt.LONG),
-        ("lLastY", wt.LONG),
-        ("ulExtraInformation", wt.ULONG),
-    ]
+    WNDPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM
+    )
 
-
-class RAWKEYBOARD(ctypes.Structure):
-    _fields_ = [
-        ("MakeCode", wt.USHORT),
-        ("Flags", wt.USHORT),
-        ("Reserved", wt.USHORT),
-        ("VKey", wt.USHORT),
-        ("Message", wt.UINT),
-        ("ExtraInformation", wt.ULONG),
-    ]
-
-
-class _RAWINPUT_DATA(ctypes.Union):
-    _fields_ = [
-        ("mouse", RAWMOUSE),
-        ("keyboard", RAWKEYBOARD),
-    ]
-
-
-class RAWINPUT(ctypes.Structure):
-    _fields_ = [
-        ("header", RAWINPUTHEADER),
-        ("data", _RAWINPUT_DATA),
-    ]
-
-
-WNDPROC = ctypes.WINFUNCTYPE(
-    ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM
-)
-
-
-class WNDCLASSEXW(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wt.UINT),
-        ("style", wt.UINT),
-        ("lpfnWndProc", WNDPROC),
-        ("cbClsExtra", ctypes.c_int),
-        ("cbWndExtra", ctypes.c_int),
-        ("hInstance", wt.HINSTANCE),
-        ("hIcon", wt.HICON),
-        ("hCursor", wt.HANDLE),
-        ("hbrBackground", wt.HBRUSH),
-        ("lpszMenuName", wt.LPCWSTR),
-        ("lpszClassName", wt.LPCWSTR),
-        ("hIconSm", wt.HICON),
-    ]
+    class WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.UINT),
+            ("style", wt.UINT),
+            ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wt.HINSTANCE),
+            ("hIcon", wt.HICON),
+            ("hCursor", wt.HANDLE),
+            ("hbrBackground", wt.HBRUSH),
+            ("lpszMenuName", wt.LPCWSTR),
+            ("lpszClassName", wt.LPCWSTR),
+            ("hIconSm", wt.HICON),
+        ]
 
 
 class RawInputLogger:
@@ -375,68 +367,8 @@ class RawInputLogger:
                 self._append_record({"t": ts, "type": "key", "key": key_name, "state": state})
 
 
-def load_raw_jsonl(path: Path | str) -> list[dict[str, Any]]:
-    """記録済み JSONL（および .jsonl.gz 圧縮済み）Raw Input ログを透過的に読み込む。"""
-    p = Path(path)
-    samples: list[dict[str, Any]] = []
-    opener = gzip.open if p.suffix.lower() == ".gz" else open
-    with opener(p, "rt", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                samples.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return samples
-
-
-def compress_old_raw_logs(
-    raw_dir: Path | None = None,
-    active_log_path: Optional[str] = None,
-    min_age_hours: float = 0.0,
-) -> dict[str, Any]:
-    """
-    記録中でない .jsonl ファイルを .jsonl.gz へ圧縮し、元ファイルを安全に置き換える。
-    """
-    target_dir = raw_dir or RAW_LOG_DIR
-    if not target_dir.exists():
-        return {"compressed_count": 0, "saved_bytes": 0, "renamed_map": {}}
-
-    active_resolved = str(Path(active_log_path).resolve()).lower() if active_log_path else None
-    now_ts = time.time()
-    compressed = 0
-    saved_bytes = 0
-    renamed_map: dict[str, str] = {}
-
-    for p in sorted(target_dir.glob("*.jsonl")):
-        if active_resolved and str(p.resolve()).lower() == active_resolved:
-            continue
-        try:
-            st = p.stat()
-        except OSError:
-            continue
-        if min_age_hours > 0 and (now_ts - st.st_mtime) < min_age_hours * 3600.0:
-            continue
-
-        gz_path = p.with_suffix(".jsonl.gz")
-        orig_size = st.st_size
-        with p.open("rb") as f_in, gzip.open(gz_path, "wb", compresslevel=6) as f_out:
-            while True:
-                chunk = f_in.read(65536)
-                if not chunk:
-                    break
-                f_out.write(chunk)
-        new_size = gz_path.stat().st_size
-        p.unlink()
-        compressed += 1
-        saved_bytes += max(0, orig_size - new_size)
-        renamed_map[str(p)] = str(gz_path)
-
-    return {
-        "compressed_count": compressed,
-        "saved_bytes": saved_bytes,
-        "saved_mb": round(saved_bytes / (1024 * 1024), 2),
-        "renamed_map": renamed_map,
-    }
+__all__ = [
+    "RawInputLogger",
+    "load_raw_jsonl",
+    "compress_old_raw_logs",
+]

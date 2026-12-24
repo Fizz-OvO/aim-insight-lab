@@ -13,7 +13,7 @@ from aim_analyzer.analysis.metrics import build_unified_events
 from aim_analyzer.config import RAW_LOG_DIR, ensure_data_dirs
 from aim_analyzer.db import AimDatabase
 from aim_analyzer.logger.handcam import HANDCAM_LOG_DIR, load_handcam_jsonl
-from aim_analyzer.logger.raw_input import load_raw_jsonl
+from aim_analyzer.logger.raw_io import load_raw_jsonl
 from aim_analyzer.models import ConditionTags, SessionRecord
 from aim_analyzer.parsers.kovaaks import (
     KovaaksParsedRun,
@@ -106,6 +106,7 @@ def scan_kovaaks_stats_folder(
     db: AimDatabase,
     raw_log_dir: Path | None = None,
     max_files: int = 500,
+    min_file_age_sec: float = 0.0,
 ) -> ScanSummary:
     """
     指定された KovaaK's Stats フォルダ内の `*Stats.csv` をスキャンし、
@@ -121,32 +122,39 @@ def scan_kovaaks_stats_folder(
         summary.errors.append(f"フォルダが存在しません: {folder}")
         return summary
 
-    # 既存の csv_path / run_id を取得して重複取り込みを回避
-    existing_runs = db.list_runs(limit=100_000)
-    existing_run_ids = {r["run_id"] for r in existing_runs}
-    existing_paths = {
-        str(Path(r["csv_path"]).resolve()).lower()
-        for r in existing_runs
-        if r.get("csv_path")
-    }
+    # 既存の csv_path / run_id のみを軽量取得して重複取り込みを回避
+    existing_run_ids, existing_paths = db.list_imported_run_keys()
 
-    # 新しいファイルから優先的に最大 max_files 件を処理
-    csv_files = sorted(
+    all_csv = sorted(
         folder.glob("*Stats.csv"),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
-    )[:max_files]
-    summary.total_csv_found = len(csv_files)
+    )
+    summary.total_csv_found = len(all_csv)
+
+    # 未取り込みファイルだけを抽出してからバッチ上限 max_files を適用
+    now_sec = time.time()
+    pending_csv: list[Path] = []
+    for p in all_csv:
+        resolved_key = str(p.resolve()).lower()
+        if resolved_key in existing_paths:
+            summary.skipped_existing += 1
+            continue
+        if min_file_age_sec > 0.0:
+            try:
+                if (now_sec - p.stat().st_mtime) < min_file_age_sec:
+                    continue
+            except OSError:
+                continue
+        pending_csv.append(p)
+        if len(pending_csv) >= max_files:
+            break
 
     sessions_cache = db.list_sessions(limit=200)
     touched_scenarios: set[str] = set()
 
-    for csv_path in reversed(csv_files):
+    for csv_path in reversed(pending_csv):
         resolved_key = str(csv_path.resolve()).lower()
-        if resolved_key in existing_paths:
-            summary.skipped_existing += 1
-            continue
-
         try:
             parsed = parse_kovaaks_csv(csv_path)
         except Exception as exc:
@@ -182,47 +190,50 @@ def scan_kovaaks_stats_folder(
             )
             sessions_cache = db.list_sessions(limit=200)
 
-        db.upsert_run(parsed.to_run_record(session_id))
+        # イベント生成・手元カメラ突合を完了してから、ラン＋イベントを1トランザクションで原子的に登録
+        events = []
+        try:
+            if raw_samples:
+                events = build_unified_events(
+                    raw_samples=raw_samples,
+                    session_id=session_id,
+                    session_start_ms=sess_start_ms,
+                    scenario=parsed.scenario,
+                    source="aim_trainer",
+                    tags=tags,
+                    kovaaks_run=parsed,
+                )
+                hc_path = HANDCAM_LOG_DIR / f"{session_id}.jsonl"
+                hc_samples: list[dict[str, Any]] = []
+                if hc_path.exists():
+                    hc_samples = load_handcam_jsonl(hc_path)
+                elif HANDCAM_LOG_DIR.exists():
+                    run_start = parsed.started_at_ms
+                    run_end = int(parsed.started_at_ms + parsed.duration_sec * 1000)
+                    for cand in sorted(HANDCAM_LOG_DIR.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:5]:
+                        s_list = load_handcam_jsonl(cand)
+                        if not s_list:
+                            continue
+                        t0, t1 = int(s_list[0].get("t", 0)), int(s_list[-1].get("t", 0))
+                        if t0 <= run_end + 5000 and t1 >= run_start - 5000:
+                            hc_samples = s_list
+                            break
+                if hc_samples:
+                    attach_handcam_to_events(
+                        events, hc_samples, raw_samples=raw_samples
+                    )
+            inserted = db.upsert_run_with_events(parsed.to_run_record(session_id), events)
+        except Exception as exc:
+            summary.errors.append(f"{csv_path.name}: {exc}")
+            continue
+
         existing_run_ids.add(parsed.run_id)
         existing_paths.add(resolved_key)
         summary.imported_runs += 1
         touched_scenarios.add(parsed.scenario)
-
-        if raw_samples:
-            events = build_unified_events(
-                raw_samples=raw_samples,
-                session_id=session_id,
-                session_start_ms=sess_start_ms,
-                scenario=parsed.scenario,
-                source="aim_trainer",
-                tags=tags,
-                kovaaks_run=parsed,
-            )
-            # 同時刻の手元カメラログがあれば自動でホーム内外・位置を突合
-            hc_path = HANDCAM_LOG_DIR / f"{session_id}.jsonl"
-            hc_samples: list[dict[str, Any]] = []
-            if hc_path.exists():
-                hc_samples = load_handcam_jsonl(hc_path)
-            elif HANDCAM_LOG_DIR.exists():
-                # セッションIDが異なる場合（ブラウザ側 MediaPipe 単独記録等）も同時刻ログをフォールバック検索
-                run_start = parsed.started_at_ms
-                run_end = int(parsed.started_at_ms + parsed.duration_sec * 1000)
-                for cand in sorted(HANDCAM_LOG_DIR.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:5]:
-                    s_list = load_handcam_jsonl(cand)
-                    if not s_list:
-                        continue
-                    t0, t1 = int(s_list[0].get("t", 0)), int(s_list[-1].get("t", 0))
-                    if t0 <= run_end + 5000 and t1 >= run_start - 5000:
-                        hc_samples = s_list
-                        break
-            if hc_samples:
-                attach_handcam_to_events(
-                    events, hc_samples, raw_samples=raw_samples
-                )
-            inserted = db.insert_events(events, run_id=parsed.run_id)
-            if inserted > 0:
-                summary.matched_raw_runs += 1
-                summary.inserted_events += inserted
+        if inserted > 0:
+            summary.matched_raw_runs += 1
+            summary.inserted_events += inserted
 
     # 更新があったシナリオのスコアパーセンタイルを一括再計算
     for sc in touched_scenarios:
@@ -252,6 +263,7 @@ class KovaaksFolderWatcher:
         self._watching = False
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._scan_lock = threading.Lock()
         self._last_summary: Optional[ScanSummary] = None
 
     @property
@@ -262,15 +274,18 @@ class KovaaksFolderWatcher:
         with self._lock:
             self.stats_dir = stats_dir.strip()
 
-    def scan_now(self) -> ScanSummary:
-        """手動または即時に1回スキャンを実行する。"""
-        with self._lock:
-            target = self.stats_dir
-        summary = scan_kovaaks_stats_folder(target, db=self.db)
-        self._last_summary = summary
-        if self.on_scan:
-            self.on_scan(summary)
-        return summary
+    def scan_now(self, min_file_age_sec: float = 0.0) -> ScanSummary:
+        """手動または即時に1回スキャンを実行する（同時実行は排他制御）。"""
+        with self._scan_lock:
+            with self._lock:
+                target = self.stats_dir
+            summary = scan_kovaaks_stats_folder(
+                target, db=self.db, min_file_age_sec=min_file_age_sec
+            )
+            self._last_summary = summary
+            if self.on_scan:
+                self.on_scan(summary)
+            return summary
 
     def start(self) -> None:
         if self._watching:
@@ -290,7 +305,7 @@ class KovaaksFolderWatcher:
         while self._watching:
             if self.stats_dir:
                 try:
-                    self.scan_now()
+                    self.scan_now(min_file_age_sec=1.5)
                 except Exception as exc:
                     print(f"[KovaaksFolderWatcher] スキャンエラー: {exc}", flush=True)
             # 停止レスポンスを良くするため 0.5 秒刻みで待機

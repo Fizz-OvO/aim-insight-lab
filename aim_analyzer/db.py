@@ -295,7 +295,12 @@ class AimDatabase:
                     )
 
     def list_runs(
-        self, scenario: Optional[str] = None, source: Optional[str] = None, limit: int = 200
+        self,
+        scenario: Optional[str] = None,
+        source: Optional[str] = None,
+        start_ms: Optional[int] = None,
+        end_ms: Optional[int] = None,
+        limit: int = 200,
     ) -> list[dict[str, Any]]:
         query = "SELECT * FROM runs WHERE 1=1"
         params: list[Any] = []
@@ -305,6 +310,12 @@ class AimDatabase:
         if source:
             query += " AND source = ?"
             params.append(source)
+        if start_ms is not None:
+            query += " AND started_at_ms >= ?"
+            params.append(int(start_ms))
+        if end_ms is not None:
+            query += " AND started_at_ms <= ?"
+            params.append(int(end_ms))
         query += " ORDER BY started_at_ms DESC LIMIT ?"
         params.append(limit)
         with self.connect() as conn:
@@ -316,9 +327,153 @@ class AimDatabase:
             res.append(item)
         return res
 
+    def list_imported_run_keys(self) -> tuple[set[str], set[str]]:
+        """重複スキャン判定用に (run_id集合, 正規化csv_path集合) のみを軽量取得する。"""
+        with self.connect() as conn:
+            rows = conn.execute("SELECT run_id, csv_path FROM runs").fetchall()
+        run_ids: set[str] = set()
+        csv_paths: set[str] = set()
+        for r in rows:
+            run_ids.add(str(r["run_id"]))
+            if r["csv_path"]:
+                csv_paths.add(str(Path(r["csv_path"]).resolve()).lower())
+        return run_ids, csv_paths
+
+    def upsert_run_with_events(
+        self,
+        run: RunRecord,
+        events: list[UnifiedAimEvent],
+    ) -> int:
+        """ランと紐づくイベント群を単一トランザクションで原子的に登録する。"""
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, session_id, source, scenario, started_at_ms, duration_sec,
+                    score, accuracy, avg_ttk_ms, kills, score_percentile, csv_path, extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    score = excluded.score,
+                    accuracy = excluded.accuracy,
+                    avg_ttk_ms = excluded.avg_ttk_ms,
+                    kills = excluded.kills,
+                    score_percentile = excluded.score_percentile,
+                    extra_json = excluded.extra_json
+                """,
+                (
+                    run.run_id,
+                    run.session_id,
+                    run.source,
+                    run.scenario,
+                    run.started_at_ms,
+                    run.duration_sec,
+                    run.score,
+                    run.accuracy,
+                    run.avg_ttk_ms,
+                    run.kills,
+                    run.score_percentile,
+                    run.csv_path,
+                    json.dumps(run.extra, ensure_ascii=False),
+                ),
+            )
+            for ev in events:
+                self._insert_event_row(conn, ev, run_id=run.run_id)
+        return len(events)
+
     # ------------------------------------------------------------------
     # イベント操作
     # ------------------------------------------------------------------
+    def _insert_event_row(
+        self,
+        conn: sqlite3.Connection,
+        ev: UnifiedAimEvent,
+        run_id: Optional[str] = None,
+    ) -> None:
+        m = ev.input_metrics
+        c = ev.context
+        o = ev.outcome
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO events (
+                event_id, run_id, session_id, source, timestamp_ms, elapsed_min, scenario,
+                direction_deg, direction_sector, path_efficiency, peak_velocity,
+                overshoot_px, undershoot_px, overshoot_ratio, undershoot_ratio,
+                micro_correction_ms, reversal_count, jerk_rms,
+                on_shot_drift_px, on_shot_drift_deg, confirm_time_ms,
+                reversal_latency_ms, tracking_velocity_sd,
+                total_distance_px, total_duration_ms,
+                cm_per_360, dpi, peak_velocity_deg, jerk_rms_deg,
+                overshoot_deg, undershoot_deg, total_distance_deg, on_shot_drift_dynamic,
+                hit, ttk_ms, run_score, run_score_percentile,
+                tags_json, context_json, trajectory_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ev.event_id,
+                run_id,
+                ev.meta.session_id,
+                ev.source,
+                ev.meta.timestamp_ms,
+                ev.meta.elapsed_min,
+                c.scenario,
+                m.direction_deg,
+                m.direction_sector,
+                m.path_efficiency,
+                m.peak_velocity,
+                m.overshoot_px,
+                m.undershoot_px,
+                m.overshoot_ratio,
+                m.undershoot_ratio,
+                m.micro_correction_ms,
+                m.reversal_count,
+                m.jerk_rms,
+                m.on_shot_drift_px,
+                m.on_shot_drift_deg,
+                m.confirm_time_ms,
+                m.reversal_latency_ms,
+                m.tracking_velocity_sd,
+                m.total_distance_px,
+                m.total_duration_ms,
+                m.cm_per_360,
+                m.dpi,
+                m.peak_velocity_deg,
+                m.jerk_rms_deg,
+                m.overshoot_deg,
+                m.undershoot_deg,
+                m.total_distance_deg,
+                m.on_shot_drift_dynamic,
+                None if o.hit is None else int(o.hit),
+                o.ttk_ms,
+                o.run_score,
+                o.run_score_percentile,
+                json.dumps(ev.meta.tags.to_dict(), ensure_ascii=False),
+                json.dumps(
+                    {
+                        "scenario": c.scenario,
+                        "is_hold_fire": c.is_hold_fire,
+                        "distance_band": c.distance_band,
+                        "initial_angle_deg": c.initial_angle_deg,
+                        "stopped_before_shot": c.stopped_before_shot,
+                        "crouched": c.crouched,
+                        "video_path": c.video_path,
+                        "video_timestamp_sec": c.video_timestamp_sec,
+                        "hand_x": c.hand_x,
+                        "hand_y": c.hand_y,
+                        "hand_offset": c.hand_offset,
+                        "hand_zone": c.hand_zone,
+                        "in_home_position": c.in_home_position,
+                        "hand_tremor": c.hand_tremor,
+                        "wrist_angle_deg": c.wrist_angle_deg,
+                        "wrist_ratio_pct": c.wrist_ratio_pct,
+                        "aim_style": c.aim_style,
+                        "event_accuracy": c.event_accuracy,
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(ev.trajectory, ensure_ascii=False),
+            ),
+        )
+
     def insert_events(
         self, events: list[UnifiedAimEvent], run_id: Optional[str] = None
     ) -> int:
@@ -327,90 +482,7 @@ class AimDatabase:
             return 0
         with self.connect() as conn:
             for ev in events:
-                m = ev.input_metrics
-                c = ev.context
-                o = ev.outcome
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO events (
-                        event_id, run_id, session_id, source, timestamp_ms, elapsed_min, scenario,
-                        direction_deg, direction_sector, path_efficiency, peak_velocity,
-                        overshoot_px, undershoot_px, overshoot_ratio, undershoot_ratio,
-                        micro_correction_ms, reversal_count, jerk_rms,
-                        on_shot_drift_px, on_shot_drift_deg, confirm_time_ms,
-                        reversal_latency_ms, tracking_velocity_sd,
-                        total_distance_px, total_duration_ms,
-                        cm_per_360, dpi, peak_velocity_deg, jerk_rms_deg,
-                        overshoot_deg, undershoot_deg, total_distance_deg, on_shot_drift_dynamic,
-                        hit, ttk_ms, run_score, run_score_percentile,
-                        tags_json, context_json, trajectory_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        ev.event_id,
-                        run_id,
-                        ev.meta.session_id,
-                        ev.source,
-                        ev.meta.timestamp_ms,
-                        ev.meta.elapsed_min,
-                        c.scenario,
-                        m.direction_deg,
-                        m.direction_sector,
-                        m.path_efficiency,
-                        m.peak_velocity,
-                        m.overshoot_px,
-                        m.undershoot_px,
-                        m.overshoot_ratio,
-                        m.undershoot_ratio,
-                        m.micro_correction_ms,
-                        m.reversal_count,
-                        m.jerk_rms,
-                        m.on_shot_drift_px,
-                        m.on_shot_drift_deg,
-                        m.confirm_time_ms,
-                        m.reversal_latency_ms,
-                        m.tracking_velocity_sd,
-                        m.total_distance_px,
-                        m.total_duration_ms,
-                        m.cm_per_360,
-                        m.dpi,
-                        m.peak_velocity_deg,
-                        m.jerk_rms_deg,
-                        m.overshoot_deg,
-                        m.undershoot_deg,
-                        m.total_distance_deg,
-                        m.on_shot_drift_dynamic,
-                        None if o.hit is None else int(o.hit),
-                        o.ttk_ms,
-                        o.run_score,
-                        o.run_score_percentile,
-                        json.dumps(ev.meta.tags.to_dict(), ensure_ascii=False),
-                        json.dumps(
-                            {
-                                "scenario": c.scenario,
-                                "is_hold_fire": c.is_hold_fire,
-                                "distance_band": c.distance_band,
-                                "initial_angle_deg": c.initial_angle_deg,
-                                "stopped_before_shot": c.stopped_before_shot,
-                                "crouched": c.crouched,
-                                "video_path": c.video_path,
-                                "video_timestamp_sec": c.video_timestamp_sec,
-                                "hand_x": c.hand_x,
-                                "hand_y": c.hand_y,
-                                "hand_offset": c.hand_offset,
-                                "hand_zone": c.hand_zone,
-                                "in_home_position": c.in_home_position,
-                                "hand_tremor": c.hand_tremor,
-                                "wrist_angle_deg": c.wrist_angle_deg,
-                                "wrist_ratio_pct": c.wrist_ratio_pct,
-                                "aim_style": c.aim_style,
-                                "event_accuracy": c.event_accuracy,
-                            },
-                            ensure_ascii=False,
-                        ),
-                        json.dumps(ev.trajectory, ensure_ascii=False),
-                    ),
-                )
+                self._insert_event_row(conn, ev, run_id=run_id)
         return len(events)
 
     def query_events(
@@ -418,9 +490,12 @@ class AimDatabase:
         scenario: Optional[str] = None,
         source: Optional[str] = None,
         session_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        start_ms: Optional[int] = None,
+        end_ms: Optional[int] = None,
         limit: int = 5000,
     ) -> list[dict[str, Any]]:
-        """フィルタ条件に一致するイベント辞書リストを取得する。"""
+        """フィルタ条件に一致する最新 limit 件のイベントを時系列昇順で取得する。"""
         query = "SELECT * FROM events WHERE 1=1"
         params: list[Any] = []
         if scenario:
@@ -432,10 +507,20 @@ class AimDatabase:
         if session_id:
             query += " AND session_id = ?"
             params.append(session_id)
-        query += " ORDER BY timestamp_ms ASC LIMIT ?"
+        if run_id:
+            query += " AND run_id = ?"
+            params.append(run_id)
+        if start_ms is not None:
+            query += " AND timestamp_ms >= ?"
+            params.append(int(start_ms))
+        if end_ms is not None:
+            query += " AND timestamp_ms <= ?"
+            params.append(int(end_ms))
+        query += " ORDER BY timestamp_ms DESC LIMIT ?"
         params.append(limit)
         with self.connect() as conn:
             rows = conn.execute(query, params).fetchall()
+        rows.reverse()
         results = []
         for row in rows:
             item = dict(row)

@@ -277,10 +277,43 @@ def _filter_events_for_cohens_mode(
             for idx, (rid, (_, val)) in enumerate(ordered):
                 w_start = max(0, idx - 4)
                 trend = float(np.mean(scores[w_start : idx + 1]))
-                residual_by_run[rid] = val - trend
+                denom = max(abs(trend), 1.0)
+                residual_by_run[rid] = (val - trend) / denom
         return scored_events, residual_by_run
 
     return scored_events, {}
+
+
+def _compute_run_normalized_scores(
+    run_records: dict[str, dict[str, Any]],
+    mode: str,
+    residual_map: dict[str, float],
+) -> dict[str, float]:
+    """
+    各ランの比較スコアを算出する。
+    複数シナリオが混在する場合でも生スコアの尺度差が交絡しないよう、
+    同一シナリオ内の順位パーセンタイル（0.0〜1.0）へ正規化する。
+    """
+    if mode == "residual" and residual_map:
+        return {rid: residual_map.get(rid, 0.0) for rid in run_records}
+
+    scenarios = {r["scenario"] for r in run_records.values()}
+    if mode == "all" and all(r["percentile"] is not None for r in run_records.values()):
+        return {rid: float(r["percentile"]) for rid, r in run_records.items()}
+
+    if len(scenarios) <= 1:
+        return {rid: float(r["score"]) for rid, r in run_records.items()}
+
+    norm_scores: dict[str, float] = {}
+    by_sc: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    for rid, r in run_records.items():
+        by_sc[r["scenario"]].append((rid, float(r["score"])))
+    for sc, items in by_sc.items():
+        items.sort(key=lambda x: x[1])
+        n = len(items)
+        for idx, (rid, _) in enumerate(items):
+            norm_scores[rid] = (idx / (n - 1)) if n > 1 else 0.5
+    return norm_scores
 
 
 def compute_good_vs_bad_factors(
@@ -292,20 +325,33 @@ def compute_good_vs_bad_factors(
     """
     好調群（上位20%）vs 不調群（下位20%）を比較し、
     全指標の効果量（Cohen's d）とWelch's t検定のp値を算出して絶対値順にランキングする。
-    mode:
-      - "all": 全期間パーセンタイル
-      - "recent_30d": 直近30日
-      - "recent_50": 直近50ラン
-      - "residual": 移動平均トレンドからの残差（成長トレンド交絡を除去）
+    同一ラン内イベントの疑似反復を防ぐため、ラン単位（1ラン＝1サンプル）に集約して検定する。
     """
     scored_all = [e for e in events if e.get("run_score") is not None]
     scored, residual_map = _filter_events_for_cohens_mode(scored_all, mode)
 
-    if len(scored) < 10:
+    run_records: dict[str, dict[str, Any]] = {}
+    for e in scored:
+        rid = str(e.get("run_id") or e.get("event_id"))
+        if rid not in run_records:
+            run_records[rid] = {
+                "scenario": str(e.get("scenario") or ""),
+                "score": float(e.get("run_score") or 0.0),
+                "percentile": (
+                    float(e["run_score_percentile"])
+                    if e.get("run_score_percentile") is not None
+                    else None
+                ),
+                "events": [],
+            }
+        run_records[rid]["events"].append(e)
+
+    if len(run_records) < 4:
         return {
             "ready": False,
             "mode": mode,
-            "message": "比較にはスコア付きイベントが10件以上必要です。",
+            "unit_level": "run",
+            "message": "比較にはスコア付きランが4ラン以上必要です。",
             "good_count": 0,
             "bad_count": 0,
             "low_sample_warning": True,
@@ -314,32 +360,21 @@ def compute_good_vs_bad_factors(
 
     high_cut = 1.0 - percentile
     low_cut = percentile
+    norm_score_map = _compute_run_normalized_scores(run_records, mode, residual_map)
+    vals_arr = np.array(list(norm_score_map.values()), dtype=np.float64)
+    q_high = float(np.quantile(vals_arr, high_cut))
+    q_low = float(np.quantile(vals_arr, low_cut))
 
-    if mode == "residual" and residual_map:
-        res_vals = np.array([residual_map.get(str(e.get("run_id") or e.get("event_id")), 0.0) for e in scored])
-        q_high = float(np.quantile(res_vals, high_cut))
-        q_low = float(np.quantile(res_vals, low_cut))
-        good_group = [e for e in scored if residual_map.get(str(e.get("run_id") or e.get("event_id")), 0.0) >= q_high]
-        bad_group = [e for e in scored if residual_map.get(str(e.get("run_id") or e.get("event_id")), 0.0) <= q_low]
-    elif mode == "all":
-        good_group = [
-            e for e in scored if e.get("run_score_percentile") is not None and float(e["run_score_percentile"]) >= high_cut
-        ]
-        bad_group = [
-            e for e in scored if e.get("run_score_percentile") is not None and float(e["run_score_percentile"]) <= low_cut
-        ]
-        if len(good_group) < 3 or len(bad_group) < 3:
-            scores_arr = np.array([float(e.get("run_score") or 0.0) for e in scored])
-            q_high = float(np.quantile(scores_arr, high_cut))
-            q_low = float(np.quantile(scores_arr, low_cut))
-            good_group = [e for e in scored if float(e.get("run_score") or 0.0) >= q_high]
-            bad_group = [e for e in scored if float(e.get("run_score") or 0.0) <= q_low]
-    else:
-        scores_arr = np.array([float(e.get("run_score") or 0.0) for e in scored])
-        q_high = float(np.quantile(scores_arr, high_cut))
-        q_low = float(np.quantile(scores_arr, low_cut))
-        good_group = [e for e in scored if float(e.get("run_score") or 0.0) >= q_high]
-        bad_group = [e for e in scored if float(e.get("run_score") or 0.0) <= q_low]
+    good_run_ids = [rid for rid, v in norm_score_map.items() if v >= q_high]
+    bad_run_ids = [rid for rid, v in norm_score_map.items() if v <= q_low]
+    if set(good_run_ids) & set(bad_run_ids):
+        ordered_rids = [rid for rid, _ in sorted(norm_score_map.items(), key=lambda kv: kv[1])]
+        k = max(2, int(round(len(ordered_rids) * percentile)))
+        bad_run_ids = ordered_rids[:k]
+        good_run_ids = ordered_rids[-k:]
+
+    good_event_count = sum(len(run_records[rid]["events"]) for rid in good_run_ids)
+    bad_event_count = sum(len(run_records[rid]["events"]) for rid in bad_run_ids)
 
     ranking: list[dict[str, Any]] = []
     for m in METRIC_CATALOG:
@@ -347,20 +382,30 @@ def compute_good_vs_bad_factors(
         g_list: list[float] = []
         b_list: list[float] = []
         used_unit = str(m["unit"])
-        for e in good_group:
-            v, u = _extract_metric_value(e, m, unit_mode=unit_mode)
-            if v is not None:
-                g_list.append(v)
-                used_unit = u
-        for e in bad_group:
-            v, u = _extract_metric_value(e, m, unit_mode=unit_mode)
-            if v is not None:
-                b_list.append(v)
-                used_unit = u
 
-        g_vals = np.array(g_list)
-        b_vals = np.array(b_list)
-        if len(g_vals) < 3 or len(b_vals) < 3:
+        for rid in good_run_ids:
+            ev_vals: list[float] = []
+            for e in run_records[rid]["events"]:
+                v, u = _extract_metric_value(e, m, unit_mode=unit_mode)
+                if v is not None:
+                    ev_vals.append(v)
+                    used_unit = u
+            if ev_vals:
+                g_list.append(float(np.mean(ev_vals)))
+
+        for rid in bad_run_ids:
+            ev_vals = []
+            for e in run_records[rid]["events"]:
+                v, u = _extract_metric_value(e, m, unit_mode=unit_mode)
+                if v is not None:
+                    ev_vals.append(v)
+                    used_unit = u
+            if ev_vals:
+                b_list.append(float(np.mean(ev_vals)))
+
+        g_vals = np.array(g_list, dtype=np.float64)
+        b_vals = np.array(b_list, dtype=np.float64)
+        if len(g_vals) < 2 or len(b_vals) < 2:
             continue
 
         mean_g = float(np.mean(g_vals))
@@ -387,7 +432,7 @@ def compute_good_vs_bad_factors(
         else:
             effect_label = "微小"
 
-        low_n = min(len(g_vals), len(b_vals)) < 10
+        low_n = min(len(g_vals), len(b_vals)) < 5
         ranking.append(
             {
                 "key": key,
@@ -407,7 +452,7 @@ def compute_good_vs_bad_factors(
         )
 
     ranking.sort(key=lambda r: r["abs_d"], reverse=True)
-    overall_low = min(len(good_group), len(bad_group)) < 10
+    overall_low = min(len(good_run_ids), len(bad_run_ids)) < 5
     mode_labels = {
         "all": "全期間",
         "recent_30d": "直近30日",
@@ -415,18 +460,21 @@ def compute_good_vs_bad_factors(
         "residual": "成長トレンド残差",
     }
     top_summary = (
-        f"[{mode_labels.get(mode, mode)}] 最大効果量: {ranking[0]['label']} (d = {ranking[0]['cohens_d']:+.2f} / 好調 n={len(good_group)} vs 不調 n={len(bad_group)})"
-        + (" ※参考値(n<10)" if overall_low else "")
+        f"[{mode_labels.get(mode, mode)}] 最大効果量: {ranking[0]['label']} (d = {ranking[0]['cohens_d']:+.2f} / 好調 {len(good_run_ids)}ラン vs 不調 {len(bad_run_ids)}ラン)"
+        + (" ※参考値(ラン数<5)" if overall_low else "")
         if ranking
         else "有意な差分が検出されませんでした。"
     )
 
     return {
-        "ready": True,
+        "ready": len(ranking) > 0,
         "mode": mode,
+        "unit_level": "run",
         "unit_mode": unit_mode,
-        "good_count": len(good_group),
-        "bad_count": len(bad_group),
+        "good_count": len(good_run_ids),
+        "bad_count": len(bad_run_ids),
+        "good_event_count": good_event_count,
+        "bad_event_count": bad_event_count,
         "low_sample_warning": overall_low,
         "top_summary": top_summary,
         "ranking": ranking,
