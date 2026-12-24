@@ -30,6 +30,7 @@ class ScanSummary:
     total_csv_found: int = 0
     imported_runs: int = 0
     skipped_existing: int = 0
+    deferred_recent: int = 0
     matched_raw_runs: int = 0
     inserted_events: int = 0
     errors: list[str] = field(default_factory=list)
@@ -41,6 +42,7 @@ class ScanSummary:
             "total_csv_found": self.total_csv_found,
             "imported_runs": self.imported_runs,
             "skipped_existing": self.skipped_existing,
+            "deferred_recent": self.deferred_recent,
             "matched_raw_runs": self.matched_raw_runs,
             "inserted_events": self.inserted_events,
             "error_count": len(self.errors),
@@ -143,6 +145,7 @@ def scan_kovaaks_stats_folder(
         if min_file_age_sec > 0.0:
             try:
                 if (now_sec - p.stat().st_mtime) < min_file_age_sec:
+                    summary.deferred_recent += 1
                     continue
             except OSError:
                 continue
@@ -268,7 +271,7 @@ class KovaaksFolderWatcher:
         self._lock = threading.Lock()
         self._scan_lock = threading.Lock()
         self._last_summary: Optional[ScanSummary] = None
-        self._last_dir_sig: Optional[tuple[str, float, int]] = None
+        self._last_dir_sig: Optional[tuple[Any, ...]] = None
 
     @property
     def is_watching(self) -> bool:
@@ -305,14 +308,23 @@ class KovaaksFolderWatcher:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
 
-    def _dir_signature(self, target: str) -> Optional[tuple[str, float, int]]:
+    def _dir_signature(self, target: str) -> Optional[tuple[Any, ...]]:
         p = Path(target)
         if not p.is_dir():
             return None
         try:
             st = p.stat()
-            cnt = sum(1 for _ in p.glob("*Stats.csv"))
-            return (str(p.resolve()), st.st_mtime, cnt)
+            csvs = list(p.glob("*Stats.csv"))
+            # 上位3件の (name, mtime_ns, size) も署名に含め、既存CSVの上書き完了も検知
+            top_meta = []
+            for cp in csvs:
+                try:
+                    cst = cp.stat()
+                    top_meta.append((cst.st_mtime_ns, cst.st_size, cp.name))
+                except OSError:
+                    continue
+            top_meta.sort(reverse=True)
+            return (str(p.resolve()), st.st_mtime_ns, len(csvs), tuple(top_meta[:3]))
         except OSError:
             return None
 
@@ -323,8 +335,8 @@ class KovaaksFolderWatcher:
                     sig = self._dir_signature(self.stats_dir)
                     if sig is not None and sig != self._last_dir_sig:
                         summary = self.scan_now(min_file_age_sec=1.5)
-                        # 新規待機中ファイルが無い場合のみ署名を確定（1.5秒待機中のCSVを取りこぼさない）
-                        if summary.imported_runs > 0 or summary.skipped_existing >= summary.total_csv_found:
+                        # 待機中CSVやエラーがゼロの場合のみ署名を確定し、取りこぼしを防止
+                        if summary.deferred_recent == 0 and len(summary.errors) == 0:
                             self._last_dir_sig = sig
                 except Exception as exc:
                     print(f"[KovaaksFolderWatcher] スキャンエラー: {exc}", flush=True)

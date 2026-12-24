@@ -25,6 +25,8 @@ def load_raw_jsonl(path: Path | str) -> list[dict[str, Any]]:
                 samples.append(json.loads(line))
             except json.JSONDecodeError:
                 continue
+    if any("seq" in s for s in samples):
+        samples.sort(key=lambda s: (int(s.get("t", 0)), int(s.get("seq", 0))))
     return samples
 
 

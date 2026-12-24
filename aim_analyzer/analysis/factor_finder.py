@@ -420,6 +420,7 @@ def compute_good_vs_bad_factors(
     bad_event_count = sum(len(run_records[rid]["events"]) for rid in bad_run_ids)
 
     ranking: list[dict[str, Any]] = []
+    raw_p_values: list[float] = []
     for m in METRIC_CATALOG:
         key = m["key"]
         g_list: list[float] = []
@@ -481,6 +482,7 @@ def compute_good_vs_bad_factors(
             effect_label = "微小"
 
         low_n = min(n1, n2) < 5
+        raw_p_values.append(p_val_f)
         ranking.append(
             {
                 "key": key,
@@ -502,20 +504,21 @@ def compute_good_vs_bad_factors(
             }
         )
 
-    # Benjamini-Hochberg 法による多重比較補正 (FDR q_value)
+    # Benjamini-Hochberg 法による多重比較補正（丸め前の生 p 値から算出）
     if ranking:
         m_cnt = len(ranking)
-        p_order = sorted(range(m_cnt), key=lambda idx: ranking[idx]["p_value"])
+        p_order = sorted(range(m_cnt), key=lambda idx: raw_p_values[idx])
         prev_q = 1.0
         for rank_rev in range(m_cnt - 1, -1, -1):
             orig_i = p_order[rank_rev]
-            raw_q = ranking[orig_i]["p_value"] * m_cnt / (rank_rev + 1)
+            raw_q = raw_p_values[orig_i] * m_cnt / (rank_rev + 1)
             adj_q = min(prev_q, min(1.0, raw_q))
             ranking[orig_i]["q_value"] = round(adj_q, 4)
             prev_q = adj_q
 
     ranking.sort(key=lambda r: r["abs_d"], reverse=True)
     overall_low = min(len(good_run_ids), len(bad_run_ids)) < 5
+    effective_tail_pct = int(round((len(good_run_ids) / max(1, len(run_records))) * 100.0))
     mode_labels = {
         "all": "全期間",
         "recent_30d": "直近30日",
@@ -523,7 +526,8 @@ def compute_good_vs_bad_factors(
         "residual": "成長トレンド残差",
     }
     top_summary = (
-        f"[{mode_labels.get(mode, mode)}] 最大効果量: {ranking[0]['label']} (d = {ranking[0]['cohens_d']:+.2f} / 好調 {len(good_run_ids)}ラン vs 不調 {len(bad_run_ids)}ラン)"
+        f"[{mode_labels.get(mode, mode)}] 最大効果量: {ranking[0]['label']} "
+        f"(d = {ranking[0]['cohens_d']:+.2f} / 上位{effective_tail_pct}% {len(good_run_ids)}ラン vs 下位{effective_tail_pct}% {len(bad_run_ids)}ラン)"
         + (" ※参考値(ラン数<5)" if overall_low else "")
         if ranking
         else "有意な差分が検出されませんでした。"
@@ -534,6 +538,8 @@ def compute_good_vs_bad_factors(
         "mode": mode,
         "unit_level": "run",
         "unit_mode": unit_mode,
+        "total_runs": len(run_records),
+        "effective_tail_pct": effective_tail_pct,
         "good_count": len(good_run_ids),
         "bad_count": len(bad_run_ids),
         "good_event_count": good_event_count,

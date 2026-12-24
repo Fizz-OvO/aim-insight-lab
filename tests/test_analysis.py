@@ -915,6 +915,106 @@ class TestAimAnalyzer(unittest.TestCase):
         self.assertEqual(len(segs_short), 2)
         self.assertTrue(all(not s.is_tracking for s in segs_short))
 
+    def test_phase_r3_regressions(self) -> None:
+        """Phase R3 回帰テスト: 受信前容量上限・キャッシュバスター・Watcher待機CSV・Cohen's d群割合・flush順序とseqソート。"""
+        import json
+        import os
+        import threading
+        import time
+        from fastapi.testclient import TestClient
+        from aim_analyzer.logger.raw_input import RawInputLogger
+        from aim_analyzer.logger.raw_io import load_raw_jsonl
+        from aim_analyzer.parsers.kovaaks_scanner import KovaaksFolderWatcher
+        from aim_analyzer.web.app import APP_ASSET_VERSION, APP_SESSION_TOKEN, app as fastapi_app
+
+        # 1) 受信前 Content-Length 上限拒否 (413) & 静的JSキャッシュバスター付与
+        client = TestClient(fastapi_app)
+        r_huge_cl = client.post(
+            "/api/settings",
+            content=b"{}",
+            headers={
+                "host": "127.0.0.1:8000",
+                "x-aim-token": APP_SESSION_TOKEN,
+                "content-length": "999999999",
+                "content-type": "application/json",
+            },
+        )
+        self.assertEqual(r_huge_cl.status_code, 413)
+        r_home = client.get("/", headers={"host": "127.0.0.1:8000"})
+        self.assertIn(f"/static/app.js?v={APP_ASSET_VERSION}", r_home.text)
+        self.assertIn(f"/static/handcam_mp.js?v={APP_ASSET_VERSION}", r_home.text)
+
+        # 2) Watcher: 古いCSVと直近書き込み中CSVが同時にある場合、待機CSVを取りこぼさないこと
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sdir = tmp / "stats"
+            sdir.mkdir()
+            old_csv = sdir / "1wall 6targets small - Challenge - 2026.12.24-21.00.00 Stats.csv"
+            new_csv = sdir / "1wall 6targets small - Challenge - 2026.12.24-21.05.00 Stats.csv"
+            body = (
+                "Kill #,Timestamp,Bot,Weapon,TTK,Shots,Hits,Accuracy\n"
+                "1,00:00:01.000,bot,gun,0.4,1,1,1.0\n\n"
+                "Kills:,1\nFight Time:,30.0\nScore:,100.0\nScenario:,1wall 6targets small\n"
+            )
+            old_csv.write_text(body, encoding="utf-8")
+            new_csv.write_text(body.replace("100.0", "120.0"), encoding="utf-8")
+            old_t = time.time() - 120.0
+            os.utime(old_csv, (old_t, old_t))
+
+            db = AimDatabase(tmp / "watcher_defer.db")
+            watcher = KovaaksFolderWatcher(db=db, stats_dir=str(sdir))
+            s1 = watcher.scan_now(min_file_age_sec=30.0)
+            self.assertEqual(s1.imported_runs, 1)
+            self.assertEqual(s1.deferred_recent, 1)
+            # 2回目（経過後）に残り1件が確実に取り込まれること
+            s2 = watcher.scan_now(min_file_age_sec=0.0)
+            self.assertEqual(s2.imported_runs, 1)
+            self.assertEqual(s2.deferred_recent, 0)
+            self.assertEqual(len(db.list_runs()), 2)
+
+        # 3) Cohen's d 6ラン時に effective_tail_pct == 50 が返り top_summary へ明記されること
+        evs6 = [
+            {
+                "event_id": f"e6_{r}",
+                "run_id": f"r6_{r}",
+                "scenario": "sc6",
+                "timestamp_ms": 1000 + r * 1000,
+                "run_score": 100.0 + r * 10.0,
+                "path_efficiency": 0.70 + r * 0.04,
+            }
+            for r in range(6)
+        ]
+        gvb6 = compute_good_vs_bad_factors(evs6, mode="recent_50")
+        self.assertTrue(gvb6["ready"])
+        self.assertEqual(gvb6["effective_tail_pct"], 50)
+        self.assertIn("50%", gvb6["top_summary"])
+
+        # 4) RawInputLogger: 高頻度並列 flush でも seq 順が保たれ、順不同JSONLも load_raw_jsonl で整列復元されること
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_p = Path(tmpdir) / "seq_order.jsonl"
+            logger = RawInputLogger(output_path=out_p, flush_batch_size=3)
+            def _writer(tid: int) -> None:
+                for i in range(20):
+                    logger._append_record({"t": 1000, "type": "move", "dx": tid, "dy": i})
+            ths = [threading.Thread(target=_writer, args=(k,)) for k in range(3)]
+            for th in ths:
+                th.start()
+            for th in ths:
+                th.join()
+            logger._flush_buffer()
+            raw_lines = [json.loads(ln) for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            seqs = [r["seq"] for r in raw_lines]
+            self.assertEqual(seqs, sorted(seqs))
+
+            # 意図的に順不同にしたファイルも load_raw_jsonl で (t, seq) 順に復元されること
+            shuffled_p = Path(tmpdir) / "shuffled.jsonl"
+            shuffled_p.write_text(
+                "\n".join(json.dumps(r) for r in reversed(raw_lines)) + "\n",
+                encoding="utf-8",
+            )
+            restored = load_raw_jsonl(shuffled_p)
+            self.assertEqual([r["seq"] for r in restored], sorted(seqs))
+
 
 if __name__ == "__main__":
     unittest.main()

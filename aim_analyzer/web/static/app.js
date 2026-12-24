@@ -11,7 +11,12 @@ const $ = (id) => document.getElementById(id);
   window.fetch = function (input, init) {
     const url = typeof input === "string" ? input : input?.url || "";
     const method = (init?.method || (typeof input !== "string" && input?.method) || "GET").toUpperCase();
-    const isSameOrigin = url.startsWith("/") || url.startsWith(window.location.origin);
+    let isSameOrigin = false;
+    try {
+      isSameOrigin = new URL(url, window.location.origin).origin === window.location.origin;
+    } catch (_) {
+      isSameOrigin = false;
+    }
     if (isSameOrigin && ["POST", "PUT", "DELETE", "PATCH"].includes(method)) {
       const nextInit = { ...(init || {}) };
       const headers = new Headers(nextInit.headers || (typeof input !== "string" ? input?.headers : undefined) || {});
@@ -198,6 +203,7 @@ function updateHeaderStatus(data) {
       tr && tr.is_truncated
         ? `${runs}ラン / 最新${tr.loaded.toLocaleString()}/${tr.total.toLocaleString()}件`
         : `${runs}ラン / ${evs}イベント`;
+    txt.title = tr && tr.is_truncated ? (tr.scope || "") : "";
   } else {
     dot.className = "s-dot s-dot-warn";
     txt.textContent = `${runs}ラン / Raw未記録`;
@@ -742,7 +748,7 @@ function renderGoodVsBad(gvb) {
   cohensChart = new Chart($("cohensChart"), {
     type: "bar",
     data: {
-      labels: top.map((r) => (r.low_sample ? `${r.label} (n<10)` : r.label)),
+      labels: top.map((r) => (r.low_sample ? `${r.label} (ラン<5)` : r.label)),
       datasets: [
         {
           label: "Cohen's d",
@@ -770,17 +776,19 @@ function renderGoodVsBad(gvb) {
   tableWrap.innerHTML = `
     <table class="data-table">
       <thead>
-        <tr><th>指標</th><th>d</th><th>好調平均</th><th>不調平均</th><th>n (好/不)</th></tr>
+        <tr><th>指標</th><th>d</th><th>95% CI</th><th>q値</th><th>好調平均</th><th>不調平均</th><th>ラン (好/不)</th></tr>
       </thead>
       <tbody>
         ${top
           .map(
             (r) => `
           <tr class="${r.low_sample ? "row-muted" : ""}">
-            <td>${r.label}${r.low_sample ? ' <span class="badge badge-warn">参考</span>' : ""}</td>
+            <td>${esc(r.label)}${r.low_sample ? ' <span class="badge badge-warn">参考</span>' : ""}</td>
             <td style="color:${r.cohens_d >= 0 ? "#34d399" : "#fb7185"};font-weight:700">${r.cohens_d > 0 ? "+" : ""}${r.cohens_d}</td>
-            <td>${r.good_mean}${r.unit}</td>
-            <td>${r.bad_mean}${r.unit}</td>
+            <td style="font-size:0.75rem;color:#94a3b8;">${r.ci_low != null && r.ci_high != null ? `[${r.ci_low}, ${r.ci_high}]` : "-"}</td>
+            <td style="font-size:0.75rem;">${r.q_value != null ? r.q_value : "-"}</td>
+            <td>${r.good_mean}${esc(r.unit)}</td>
+            <td>${r.bad_mean}${esc(r.unit)}</td>
             <td>${r.good_n}/${r.bad_n}</td>
           </tr>`
           )

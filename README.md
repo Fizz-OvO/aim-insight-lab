@@ -60,3 +60,19 @@ pip install -r requirements.txt
 ```powershell
 python -m unittest discover -s tests -v
 ```
+
+---
+
+## セキュリティ・脅威モデル（ローカル専用設計）
+
+本ツールは **単一ユーザーのローカルPC上（`127.0.0.1` / `localhost`）でのみ動作するデスクトップ分析ツール** として設計しています。
+
+- **防御対象**:
+  - 外部ネットワーク露出（`scripts/run_server.py` は loopback 以外のバインドを拒否）
+  - 悪性Webサイト経由の DNS Rebinding / CSRF（`Host` / `Origin` / `Referer` 検証 ＋ 起動時ワンタイムトークン `X-AIM-Token` の状態変更API必須化）
+  - 巨大ペイロードによるメモリ・ディスク圧迫（受信前の `Content-Length` およびストリーム累計バイト数上限 `413`）
+  - アップロードファイル名・`session_id` のパストラバーサル、HTMLエスケープによる XSS
+- **信頼境界（非対象）**:
+  - 同一 Windows アカウント権限で動作するローカルプロセス（同アカウントならローカルの `data/aim_analyzer.db` を直接参照できるため、ログイン認証画面は設けていません）
+  - `start_aim_analyzer.bat` の管理者権限昇格は、Windows UIPI の制約により管理者権限ゲーム（KovaaK's / VALORANT 等）の最前面時に `WM_INPUT` を取得するために使用します。
+

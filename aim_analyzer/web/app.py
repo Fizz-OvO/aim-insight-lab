@@ -75,11 +75,27 @@ _ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_\-]")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._\-]")
 APP_SESSION_TOKEN = secrets.token_urlsafe(32)
+APP_ASSET_VERSION = APP_SESSION_TOKEN[:8]
 
 MAX_CSV_UPLOAD_BYTES = 20 * 1024 * 1024       # 20 MB
 MAX_RAW_UPLOAD_BYTES = 100 * 1024 * 1024      # 100 MB
 MAX_HANDCAM_SAMPLES_PER_REQ = 500
 MAX_HANDCAM_REF_URL_BYTES = 2 * 1024 * 1024   # 2 MB
+MAX_JSON_BODY_BYTES = 2 * 1024 * 1024         # 2 MB
+MAX_IMPORT_BODY_BYTES = 125 * 1024 * 1024     # 125 MB
+MAX_REF_BODY_BYTES = 3 * 1024 * 1024          # 3 MB
+
+
+class _PayloadTooLargeError(Exception):
+    pass
+
+
+def _max_body_bytes_for_path(path: str) -> int:
+    if path == "/api/import/kovaaks":
+        return MAX_IMPORT_BODY_BYTES
+    if path == "/api/handcam/save-ref":
+        return MAX_REF_BODY_BYTES
+    return MAX_JSON_BODY_BYTES
 
 
 def _save_upload_with_limit(upload: UploadFile, dest: Path, max_bytes: int) -> int:
@@ -132,7 +148,7 @@ def _ensure_within_dir(target: Path, base_dir: Path) -> Path:
 
 @app.middleware("http")
 async def _local_security_middleware(request: Request, call_next):
-    """ローカル専用サーバーの DNS Rebinding / CSRF / 起動時トークン検証ミドルウェア。"""
+    """ローカル専用サーバーの DNS Rebinding / CSRF / 起動時トークン / 受信前容量上限ミドルウェア。"""
     host_header = request.headers.get("host", "").strip()
     if not host_header or _extract_hostname(host_header) not in _ALLOWED_LOCAL_HOSTS:
         return JSONResponse(status_code=403, content={"detail": "Forbidden host"})
@@ -148,7 +164,35 @@ async def _local_security_middleware(request: Request, call_next):
         if not req_token or not secrets.compare_digest(req_token, APP_SESSION_TOKEN):
             return JSONResponse(status_code=403, content={"detail": "Invalid or missing X-AIM-Token"})
 
-    return await call_next(request)
+        # パース・スプール前のボディサイズ上限チェック（Content-Length + ストリーム累計）
+        max_bytes = _max_body_bytes_for_path(request.url.path)
+        cl_header = request.headers.get("content-length")
+        if cl_header is not None:
+            try:
+                if int(cl_header) > max_bytes:
+                    return JSONResponse(status_code=413, content={"detail": "Payload too large"})
+            except ValueError:
+                return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length"})
+
+        orig_receive = request._receive
+        received_bytes = 0
+
+        async def _limited_receive():
+            nonlocal received_bytes
+            msg = await orig_receive()
+            if msg.get("type") == "http.request":
+                body = msg.get("body") or b""
+                received_bytes += len(body)
+                if received_bytes > max_bytes:
+                    raise _PayloadTooLargeError()
+            return msg
+
+        request._receive = _limited_receive
+
+    try:
+        return await call_next(request)
+    except _PayloadTooLargeError:
+        return JSONResponse(status_code=413, content={"detail": "Payload too large"})
 
 db = AimDatabase()
 handcam = HandCamTracker()
@@ -285,13 +329,15 @@ class HandCamRefImageRequest(BaseModel):
 # ------------------------------------------------------------------
 @app.get("/")
 def index() -> HTMLResponse:
-    """index.html へ起動時セッション・トークンを埋め込んで配信する。"""
+    """index.html へ起動時セッション・トークンと静的アセットのキャッシュバスターを埋め込んで配信する。"""
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     meta_tag = f'<meta name="aim-token" content="{APP_SESSION_TOKEN}" />'
     if "</head>" in html:
         html = html.replace("</head>", f"  {meta_tag}\n</head>", 1)
     else:
         html = meta_tag + html
+    html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={APP_ASSET_VERSION}"')
+    html = html.replace('src="/static/handcam_mp.js"', f'src="/static/handcam_mp.js?v={APP_ASSET_VERSION}"')
     return HTMLResponse(
         content=html,
         headers={"Cache-Control": "no-store, max-age=0"},
@@ -354,8 +400,10 @@ def get_dashboard(
         limit=event_limit,
     )
     base_loaded_count = len(events)
+    run_truncated = False
     # run_id 指定時は、5000件境界での部分取得を防ぐため条件付きで対象ランを全件置換取得
     if run_id:
+        run_limit = 50_000
         run_evs = db.query_events(
             scenario=sc_filter,
             source=src_filter,
@@ -363,8 +411,9 @@ def get_dashboard(
             run_id=run_id,
             start_ms=start_ms,
             end_ms=end_ms,
-            limit=50_000,
+            limit=run_limit,
         )
+        run_truncated = len(run_evs) >= run_limit
         if run_evs:
             events = [e for e in events if e.get("run_id") != run_id]
             events = sorted(events + run_evs, key=lambda e: int(e["timestamp_ms"]))
@@ -548,6 +597,8 @@ def get_dashboard(
             "loaded": base_loaded_count,
             "total": total_event_count,
             "is_truncated": total_event_count > base_loaded_count,
+            "run_truncated": run_truncated,
+            "scope": "最新5,000イベント基準（要約・方向バイアス・Cohen's d・疲労・HandCam集計に適用）",
         },
         "latest_comparison": latest_comp,
         "trend_series": trend_series,

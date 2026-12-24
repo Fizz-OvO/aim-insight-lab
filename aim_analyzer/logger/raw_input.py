@@ -187,12 +187,13 @@ class RawInputLogger:
             self._flush_buffer()
 
     def _flush_buffer(self) -> None:
-        with self._buffer_lock:
-            if not self._buffer:
-                return
-            lines = self._buffer
-            self._buffer = []
+        # _file_lock を外側に固定し、バッチ抜出順＝ファイル追記順を厳密に保証する
         with self._file_lock:
+            with self._buffer_lock:
+                if not self._buffer:
+                    return
+                lines = self._buffer
+                self._buffer = []
             self.output_path.parent.mkdir(parents=True, exist_ok=True)
             with self.output_path.open("a", encoding="utf-8") as f:
                 f.write("\n".join(lines) + "\n")
@@ -343,15 +344,20 @@ class RawInputLogger:
         self._ready_event.set()
 
         msg = wt.MSG()
-        while self._running:
-            ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-            if ret <= 0:
-                break
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
-
-        user32.DestroyWindow(hwnd)
-        user32.UnregisterClassW(class_name, hinstance)
+        try:
+            while self._running:
+                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if ret == -1:
+                    self._last_error = "GetMessageW がエラー (-1) を返しました。"
+                    break
+                if ret == 0:
+                    break
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            self._running = False
+            user32.DestroyWindow(hwnd)
+            user32.UnregisterClassW(class_name, hinstance)
 
     def _handle_wm_input(self, lparam: int) -> None:
         user32 = ctypes.windll.user32
