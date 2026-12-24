@@ -1,0 +1,311 @@
+"""KovaaK's Stats フォルダ自動スキャン＆バックグラウンド監視モジュール"""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from aim_analyzer.analysis.handcam_analysis import attach_handcam_to_events
+from aim_analyzer.analysis.metrics import build_unified_events
+from aim_analyzer.config import RAW_LOG_DIR, ensure_data_dirs
+from aim_analyzer.db import AimDatabase
+from aim_analyzer.logger.handcam import HANDCAM_LOG_DIR, load_handcam_jsonl
+from aim_analyzer.logger.raw_input import load_raw_jsonl
+from aim_analyzer.models import ConditionTags, SessionRecord
+from aim_analyzer.parsers.kovaaks import (
+    KovaaksParsedRun,
+    match_raw_log_to_run,
+    parse_kovaaks_csv,
+)
+
+
+@dataclass
+class ScanSummary:
+    """1回のフォルダスキャン結果サマリー"""
+
+    stats_dir: str
+    total_csv_found: int = 0
+    imported_runs: int = 0
+    skipped_existing: int = 0
+    matched_raw_runs: int = 0
+    inserted_events: int = 0
+    errors: list[str] = field(default_factory=list)
+    scanned_at_ms: int = field(default_factory=lambda: int(time.time() * 1000))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "stats_dir": self.stats_dir,
+            "total_csv_found": self.total_csv_found,
+            "imported_runs": self.imported_runs,
+            "skipped_existing": self.skipped_existing,
+            "matched_raw_runs": self.matched_raw_runs,
+            "inserted_events": self.inserted_events,
+            "error_count": len(self.errors),
+            "errors": self.errors[:10],
+            "scanned_at_ms": self.scanned_at_ms,
+        }
+
+
+def _find_matching_raw_samples(
+    run: KovaaksParsedRun,
+    raw_log_dir: Path,
+    sessions_cache: list[dict[str, Any]],
+) -> tuple[Optional[str], list[dict[str, Any]]]:
+    """
+    ランの実行時刻に重なるセッション／Raw Input JSONL ログを自動探索して突合する。
+    戻り値: (一致したsession_id または None, 該当区間のRaw Inputサンプル列)
+    """
+    run_start = run.started_at_ms
+    run_end = int(run.started_at_ms + run.duration_sec * 1000)
+
+    # 1) DB登録済みセッションのうち時刻が重なるものを優先チェック
+    for sess in sessions_cache:
+        s_start = int(sess.get("started_at_ms") or 0)
+        s_end = int(sess.get("ended_at_ms") or (s_start + 4 * 3600 * 1000))
+        raw_path_str = sess.get("raw_log_path")
+        if not raw_path_str:
+            continue
+        if s_start - 10_000 <= run_start <= s_end + 10_000:
+            p = Path(raw_path_str)
+            if p.exists():
+                samples = load_raw_jsonl(p)
+                matched = match_raw_log_to_run(samples, run)
+                if matched:
+                    return str(sess["session_id"]), matched
+
+    # 2) data/raw_logs 配下の未紐付けJSONL（.jsonl / .jsonl.gz）も更新時刻で候補絞り込みして探索
+    if raw_log_dir.exists():
+        cand_files = list(raw_log_dir.glob("*.jsonl")) + list(raw_log_dir.glob("*.jsonl.gz"))
+        for p in sorted(cand_files, key=lambda x: x.stat().st_mtime, reverse=True):
+            try:
+                mtime_ms = int(p.stat().st_mtime * 1000)
+            except OSError:
+                continue
+            # ラン開始〜終了の前後4時間以内に更新されたファイルのみ検査
+            if abs(mtime_ms - run_end) > 4 * 3600 * 1000:
+                continue
+            samples = load_raw_jsonl(p)
+            matched = match_raw_log_to_run(samples, run)
+            if matched:
+                return None, matched
+
+    return None, []
+
+
+def _session_id_for_day(started_at_ms: int) -> str:
+    """Raw Input未紐付けの過去CSVを日付単位のセッションへグルーピングするIDを生成する。"""
+    day_str = time.strftime("%Y%m%d", time.localtime(started_at_ms / 1000.0))
+    return f"sess_kovaaks_{day_str}"
+
+
+def scan_kovaaks_stats_folder(
+    stats_dir: Path | str,
+    db: AimDatabase,
+    raw_log_dir: Path | None = None,
+    max_files: int = 500,
+) -> ScanSummary:
+    """
+    指定された KovaaK's Stats フォルダ内の `*Stats.csv` をスキャンし、
+    未取り込みのランを増分インポートする。
+    同時刻の Raw Input ログが見つかれば自動で9指標イベントまで解析・登録する。
+    """
+    ensure_data_dirs()
+    folder = Path(stats_dir)
+    raw_dir = raw_log_dir or RAW_LOG_DIR
+    summary = ScanSummary(stats_dir=str(folder))
+
+    if not folder.exists() or not folder.is_dir():
+        summary.errors.append(f"フォルダが存在しません: {folder}")
+        return summary
+
+    # 既存の csv_path / run_id を取得して重複取り込みを回避
+    existing_runs = db.list_runs(limit=100_000)
+    existing_run_ids = {r["run_id"] for r in existing_runs}
+    existing_paths = {
+        str(Path(r["csv_path"]).resolve()).lower()
+        for r in existing_runs
+        if r.get("csv_path")
+    }
+
+    # 新しいファイルから優先的に最大 max_files 件を処理
+    csv_files = sorted(
+        folder.glob("*Stats.csv"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )[:max_files]
+    summary.total_csv_found = len(csv_files)
+
+    sessions_cache = db.list_sessions(limit=200)
+    touched_scenarios: set[str] = set()
+
+    for csv_path in reversed(csv_files):
+        resolved_key = str(csv_path.resolve()).lower()
+        if resolved_key in existing_paths:
+            summary.skipped_existing += 1
+            continue
+
+        try:
+            parsed = parse_kovaaks_csv(csv_path)
+        except Exception as exc:
+            summary.errors.append(f"{csv_path.name}: {exc}")
+            continue
+
+        if parsed.run_id in existing_run_ids:
+            summary.skipped_existing += 1
+            continue
+
+        # 同時刻のRaw Inputログがあるか自動突合
+        matched_sid, raw_samples = _find_matching_raw_samples(
+            parsed, raw_dir, sessions_cache
+        )
+        session_id = matched_sid or _session_id_for_day(parsed.started_at_ms)
+
+        sess_existing = db.get_session(session_id)
+        if sess_existing:
+            sess_start_ms = min(int(sess_existing["started_at_ms"]), parsed.started_at_ms)
+            tags = ConditionTags.from_dict(sess_existing["tags"])
+        else:
+            sess_start_ms = parsed.started_at_ms
+            tags = ConditionTags()
+            db.upsert_session(
+                SessionRecord(
+                    session_id=session_id,
+                    source="aim_trainer",
+                    app_name="kovaaks",
+                    started_at_ms=sess_start_ms,
+                    ended_at_ms=int(parsed.started_at_ms + parsed.duration_sec * 1000),
+                    tags=tags,
+                )
+            )
+            sessions_cache = db.list_sessions(limit=200)
+
+        db.upsert_run(parsed.to_run_record(session_id))
+        existing_run_ids.add(parsed.run_id)
+        existing_paths.add(resolved_key)
+        summary.imported_runs += 1
+        touched_scenarios.add(parsed.scenario)
+
+        if raw_samples:
+            events = build_unified_events(
+                raw_samples=raw_samples,
+                session_id=session_id,
+                session_start_ms=sess_start_ms,
+                scenario=parsed.scenario,
+                source="aim_trainer",
+                tags=tags,
+                kovaaks_run=parsed,
+            )
+            # 同時刻の手元カメラログがあれば自動でホーム内外・位置を突合
+            hc_path = HANDCAM_LOG_DIR / f"{session_id}.jsonl"
+            hc_samples: list[dict[str, Any]] = []
+            if hc_path.exists():
+                hc_samples = load_handcam_jsonl(hc_path)
+            elif HANDCAM_LOG_DIR.exists():
+                # セッションIDが異なる場合（ブラウザ側 MediaPipe 単独記録等）も同時刻ログをフォールバック検索
+                run_start = parsed.started_at_ms
+                run_end = int(parsed.started_at_ms + parsed.duration_sec * 1000)
+                for cand in sorted(HANDCAM_LOG_DIR.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:5]:
+                    s_list = load_handcam_jsonl(cand)
+                    if not s_list:
+                        continue
+                    t0, t1 = int(s_list[0].get("t", 0)), int(s_list[-1].get("t", 0))
+                    if t0 <= run_end + 5000 and t1 >= run_start - 5000:
+                        hc_samples = s_list
+                        break
+            if hc_samples:
+                attach_handcam_to_events(
+                    events, hc_samples, raw_samples=raw_samples
+                )
+            inserted = db.insert_events(events, run_id=parsed.run_id)
+            if inserted > 0:
+                summary.matched_raw_runs += 1
+                summary.inserted_events += inserted
+
+    # 更新があったシナリオのスコアパーセンタイルを一括再計算
+    for sc in touched_scenarios:
+        db.recompute_percentiles(sc)
+
+    return summary
+
+
+class KovaaksFolderWatcher:
+    """
+    KovaaK's の stats フォルダをバックグラウンドで定期スキャンし、
+    新しい Stats CSV が生成されたら自動取り込みするウォッチャー。
+    """
+
+    def __init__(
+        self,
+        db: AimDatabase,
+        stats_dir: str = "",
+        poll_interval_sec: float = 5.0,
+        on_scan: Optional[Callable[[ScanSummary], None]] = None,
+    ) -> None:
+        self.db = db
+        self.stats_dir = stats_dir
+        self.poll_interval_sec = max(2.0, poll_interval_sec)
+        self.on_scan = on_scan
+
+        self._watching = False
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._last_summary: Optional[ScanSummary] = None
+
+    @property
+    def is_watching(self) -> bool:
+        return self._watching
+
+    def set_stats_dir(self, stats_dir: str) -> None:
+        with self._lock:
+            self.stats_dir = stats_dir.strip()
+
+    def scan_now(self) -> ScanSummary:
+        """手動または即時に1回スキャンを実行する。"""
+        with self._lock:
+            target = self.stats_dir
+        summary = scan_kovaaks_stats_folder(target, db=self.db)
+        self._last_summary = summary
+        if self.on_scan:
+            self.on_scan(summary)
+        return summary
+
+    def start(self) -> None:
+        if self._watching:
+            return
+        self._watching = True
+        self._thread = threading.Thread(
+            target=self._loop, name="KovaaksStatsWatcher", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._watching = False
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+
+    def _loop(self) -> None:
+        while self._watching:
+            if self.stats_dir:
+                try:
+                    self.scan_now()
+                except Exception as exc:
+                    print(f"[KovaaksFolderWatcher] スキャンエラー: {exc}", flush=True)
+            # 停止レスポンスを良くするため 0.5 秒刻みで待機
+            steps = max(1, int(self.poll_interval_sec / 0.5))
+            for _ in range(steps):
+                if not self._watching:
+                    break
+                time.sleep(0.5)
+
+    def get_status(self) -> dict[str, Any]:
+        folder_exists = bool(self.stats_dir and Path(self.stats_dir).is_dir())
+        return {
+            "watching": self._watching,
+            "stats_dir": self.stats_dir,
+            "folder_exists": folder_exists,
+            "poll_interval_sec": self.poll_interval_sec,
+            "last_scan": self._last_summary.to_dict() if self._last_summary else None,
+        }

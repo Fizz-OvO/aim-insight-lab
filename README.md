@@ -1,0 +1,62 @@
+# AIM Insight Lab
+
+**「結果（命中・スコア・TTK）」「操作の質（マウス・キー入力）」「手元フォーム（Webカメラ）」「コンディション」**を統合し、自分のAIMの癖・方向別バイアス・好調の再現要因・疲労による崩れ始めを客観的に可視化するローカル自己分析ツールです。
+
+詳細設計書は [docs/architecture.md](docs/architecture.md) を参照してください。
+
+---
+
+## 主な機能
+
+1. **Windows Raw Input API 軽量ロガー ＆ 自動監視**（`aim_analyzer/logger/raw_input.py`）
+   - `WM_INPUT`（`RIDEV_INPUTSINK`）を用いて、ゲームプレイ中のマウス移動（`dx`, `dy`）・クリック・主要キー入力（WASD / CTRL / SHIFT / SPACE 等）をミリ秒精度でバックグラウンド記録。
+   - KovaaK's / VALORANT の起動・終了を自動検知して計測開始・停止します（古いログは自動 gzip 圧縮）。
+2. **KovaaK's Stats CSV 自動スキャン ＆ タイムスタンプ突合**（`aim_analyzer/parsers/kovaaks_scanner.py`）
+   - KovaaK's の Stats フォルダを定期監視し、プレイ終了と同時に新しい CSV（UTF-8 / UTF-16 自動判定）を取り込んでダッシュボードをライブ自動更新します。
+3. **信号処理 ＆ 3フェーズ動作解析（9つのコア指標）**（`aim_analyzer/analysis/`）
+   - Savitzky-Golay / Butterworth 平滑化と物理単位（`deg` / `cm/360`）正規化を適用。
+   - 初動（Ballistic）／微調整（Micro-Correction）／射撃（Confirm ±25ms）に分割し、直線率・8/16方向バイアス・オーバー/アンダーシュート率・微調整時間＆往復回数・躍度（Jerk RMS）・射撃時ブレ（動的シナリオ対応）・確認猶予・切り返し遅延・速度安定度を算出します。
+4. **好調要因 自動特定（Cohen's d）＆ 崩れ始め検知**（`aim_analyzer/analysis/factor_finder.py`）
+   - スコア上位20% vs 下位20%の効果量（Cohen's d）をランキング表示（全期間 / 直近30日 / 直近50ラン / 成長トレンド残差モード切替対応）。
+   - 10分刻みの経過時間 × 10秒コンディションタグで疲労による先行指標の悪化を可視化します。
+5. **手元カメラ連携（MediaPipe GPU 30fps ＆ マウスパッド2Dマップ）**（`aim_analyzer/web/static/handcam_mp.js`, `aim_analyzer/analysis/handcam_analysis.py`）
+   - ブラウザ内 MediaPipe Hand Landmarker（GPU / 30fps）で人差し指と中指の付け根の中点および手首を追跡。
+   - カメラ向き自動判別（0° / 90° / 180° / 270°）、ドラッグによるマウスパッド範囲選択、実マウスパッドと同じ縦横比での 2D 命中率・テンション（Jerk）・ブレ・手首比率マップ、ホーム内外5ゾーン比較、手首 vs 腕（Arm / Wrist）寄与率分析を搭載。
+   - モニター裏などで手が未検出になった区間は、直前・直後の座標と Raw Input（`dx`, `dy`）の 2×2 アフィン変換＋ブリッジ補正で自動補完します。
+6. **Phase 3 拡張機能 ＆ AI相談エクスポート**
+   - ラン内3分割（序盤/中盤/終盤）、30分自動セッション区切り、デバイス変更マイルストーン縦線表示、VALORANT WASD×射撃／CTRL 同期ズレ解析＆バースト前後3秒クリップ抽出。
+   - 外部AIへそのまま渡せる分析プロンプト自動生成と生ログ込み JSON / CSV エクスポート機能を搭載。
+
+---
+
+## 動作環境
+
+- Windows 10 / 11（64bit）
+- Python 3.10 以上
+- モダンブラウザ（Chrome / Edge 等：手元カメラ MediaPipe GPU 推論用）
+
+---
+
+## セットアップ＆起動手順
+
+### 1. リポジトリのクローン ＆ 依存パッケージのインストール
+```powershell
+git clone https://github.com/Fizz-OvO/aim-insight-lab.git
+cd aim-insight-lab
+pip install -r requirements.txt
+```
+
+### 2. 起動方法
+- **ワンクリック起動（推奨）**: `start_aim_analyzer.bat` をダブルクリック
+  - Raw Input をゲーム最前面時にも取得できるよう自動で管理者権限に昇格し、サーバー起動後にブラウザ（`http://127.0.0.1:8000`）を自動で開きます。
+- **コマンドから起動**:
+  ```powershell
+  python scripts/run_server.py
+  ```
+
+初回は右上の設定ドロワーから **「デモデータ生成」** を押すと、サンプルデータですべてのグラフ・2Dマップ・3フェーズ軌跡ビューアをすぐに確認できます。
+
+### 3. 自動テストの実行
+```powershell
+python -m unittest discover -s tests -v
+```

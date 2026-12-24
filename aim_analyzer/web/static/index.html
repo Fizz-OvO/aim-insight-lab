@@ -1,0 +1,693 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AIM Insight Lab</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <!-- 固定ヘッダー（4要素のみ） -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <div class="brand-dot"></div>
+        <h1>AIM Insight Lab</h1>
+      </div>
+      <select id="scenarioFilter" class="select-input scenario-select" title="シナリオ選択">
+        <option value="ALL">すべてのシナリオ</option>
+      </select>
+    </div>
+
+    <div class="topbar-right">
+      <div id="statusDotGroup" class="status-dot-group" title="システム稼働状況">
+        <span id="dotServer" class="s-dot s-dot-ok"></span>
+        <span id="statusDotText" class="status-dot-label">読込中...</span>
+      </div>
+      <button id="btnOpenPrompt" class="btn btn-primary btn-sm">AIプロンプト</button>
+      <button id="btnOpenDrawer" class="btn btn-secondary btn-sm" title="設定・データ管理">⚙ 設定</button>
+    </div>
+  </header>
+
+  <!-- 3タブナビゲーション -->
+  <nav class="tabbar">
+    <div class="tabbar-inner">
+      <button class="tab-btn active" data-tab="session">Session <span class="tab-sub">プレイ合間</span></button>
+      <button class="tab-btn" data-tab="deepdive">Deep Dive <span class="tab-sub">練習後分析</span></button>
+      <button class="tab-btn" data-tab="trajectory">Trajectory <span class="tab-sub">軌跡・速度検証</span></button>
+      <button class="tab-btn" data-tab="handcam">HandCam <span class="tab-sub">手元・テンション</span></button>
+      <div id="crossFilterBanner" class="cross-filter-pill hidden">
+        <span id="crossFilterText"></span>
+        <button id="btnClearRunFilter" class="btn-icon-xs" title="ラン絞り込み解除">✕</button>
+      </div>
+    </div>
+  </nav>
+
+  <main class="container">
+    <!-- ================================================================ -->
+    <!-- Tab 1: Session（プレイ合間の10秒確認） -->
+    <!-- ================================================================ -->
+    <div id="tab-session" class="tab-panel active">
+      <section class="grid-two">
+        <!-- 最新ラン vs 過去平均（ダイバージングバー＋±1.0SDハイライト） -->
+        <div class="card">
+          <div class="card-header">
+            <h2 id="latestCompTitle">最新プレイ vs 過去平均</h2>
+            <span id="latestCompBadge" class="badge badge-info">-</span>
+          </div>
+          <div id="latestKpiRow" class="latest-kpi-row"></div>
+          <div id="latestMetricChartWrap" class="chart-wrap" style="height: 210px; margin-bottom: 10px;">
+            <canvas id="latestMetricChart"></canvas>
+          </div>
+          <div id="latestMetricDiffs" class="diff-chip-grid"></div>
+        </div>
+
+        <!-- 統合スコア推移グラフ（ピル切替＋点クリックでクロスフィルタ） -->
+        <div class="card">
+          <div class="card-header">
+            <h2 id="trendTitle">スコア推移</h2>
+            <div class="pill-group" id="trendModeGroup">
+              <button class="pill active" data-val="same_scenario">同一シナリオ</button>
+              <button class="pill" data-val="recent_30">直近30ラン</button>
+              <button class="pill" data-val="today_session">今日のセッション</button>
+            </div>
+          </div>
+          <div class="chart-wrap" style="height: 295px; margin-bottom: 6px;">
+            <canvas id="unifiedTrendChart"></canvas>
+          </div>
+          <p class="muted-text" style="font-size: 0.74rem;">グラフ上の点をクリックすると、そのランの比較・軌跡へ絞り込めます。</p>
+        </div>
+      </section>
+
+      <section class="grid-two">
+        <!-- 折りたたみ式 10秒コンディション入力 -->
+        <details class="card collapsible-card" id="condDetails">
+          <summary class="card-summary">
+            <span>10秒コンディション入力</span>
+            <span id="condSummaryPreview" class="muted-text">クリックして記録</span>
+          </summary>
+          <div class="cond-inner">
+            <div class="cond-session-row">
+              <label class="muted-text">対象セッション</label>
+              <select id="sessionSelect" class="select-input select-sm"></select>
+            </div>
+            <div class="condition-grid">
+              <div class="cond-group">
+                <label>眼精疲労 (1〜5)</label>
+                <div class="pill-group" id="eyeFatigueGroup">
+                  <button class="pill" data-val="1">1</button>
+                  <button class="pill" data-val="2">2</button>
+                  <button class="pill active" data-val="3">3</button>
+                  <button class="pill" data-val="4">4</button>
+                  <button class="pill" data-val="5">5</button>
+                </div>
+              </div>
+              <div class="cond-group">
+                <label>手の感覚</label>
+                <div class="pill-group" id="handFeelGroup">
+                  <button class="pill" data-val="light">軽い</button>
+                  <button class="pill active" data-val="normal">普通</button>
+                  <button class="pill" data-val="heavy">重い</button>
+                </div>
+              </div>
+              <div class="cond-group">
+                <label>ウォームアップ</label>
+                <div class="pill-group" id="warmupGroup">
+                  <button class="pill active" data-val="true">済</button>
+                  <button class="pill" data-val="false">未</button>
+                </div>
+              </div>
+              <div class="cond-group">
+                <label>集中タグ</label>
+                <div class="pill-group" id="focusTagGroup">
+                  <button class="pill" data-val="flow">フロー</button>
+                  <button class="pill" data-val="relaxed">リラックス</button>
+                  <button class="pill active" data-val="normal">普通</button>
+                  <button class="pill" data-val="tense">力み</button>
+                  <button class="pill" data-val="distracted">散漫</button>
+                </div>
+              </div>
+            </div>
+            <div class="cond-footer">
+              <input id="condNote" type="text" class="text-input" placeholder="メモ（任意）" />
+              <button id="btnSaveCond" class="btn btn-primary btn-sm">保存</button>
+            </div>
+          </div>
+        </details>
+
+        <!-- 今日セッションの疲労ミニ指標（数値のみ） -->
+        <div class="card">
+          <div class="card-header">
+            <h2>今日セッション指標</h2>
+            <span class="badge badge-info">直近2時間</span>
+          </div>
+          <div id="fatigueMiniGrid" class="mini-kpi-grid"></div>
+        </div>
+      </section>
+
+      <!-- 直近ラン履歴 -->
+      <section class="card">
+        <div class="card-header">
+          <h2>ラン履歴（直近30件）</h2>
+          <span class="muted-text" style="font-size: 0.76rem;">行クリックで対象ランへ絞り込み</span>
+        </div>
+        <div class="table-wrap" style="max-height: 240px;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>日時</th>
+                <th>シナリオ</th>
+                <th>スコア</th>
+                <th>命中率</th>
+                <th>平均TTK</th>
+                <th>キル数</th>
+                <th>上位%</th>
+              </tr>
+            </thead>
+            <tbody id="recentRunsBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- ================================================================ -->
+    <!-- Tab 2: Deep Dive（練習後の分析） -->
+    <!-- ================================================================ -->
+    <div id="tab-deepdive" class="tab-panel">
+      <!-- ③ 日別練習ヒートマップ（直近12週間・日付クリックで絞り込み） -->
+      <section class="card">
+        <div class="card-header">
+          <h2>日別練習ヒートマップ（直近12週間）</h2>
+          <span id="heatmapBadge" class="muted-text" style="font-size: 0.76rem;">日付セルをクリックでその日に絞り込み</span>
+        </div>
+        <div id="dailyHeatmapGrid" class="heatmap-grid"></div>
+      </section>
+
+      <!-- 種別連動 9指標サマリー（主要上段＋副次折りたたみ） -->
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2>コア操作指標サマリー</h2>
+            <span id="kpiInline" class="muted-text" style="font-size: 0.78rem;"></span>
+          </div>
+          <div class="pill-group" id="unitModeGroup">
+            <button class="pill active" data-val="deg">物理単位 (deg)</button>
+            <button class="pill" data-val="px">カウント (px)</button>
+          </div>
+        </div>
+        <div id="primaryMetricsGrid" class="metrics-grid metrics-primary"></div>
+        <details class="sub-metrics-details">
+          <summary class="muted-text">副次指標を表示</summary>
+          <div id="secondaryMetricsGrid" class="metrics-grid" style="margin-top: 10px;"></div>
+        </details>
+      </section>
+
+      <!-- Cohen's d ランキング ＆ 方向別バイアス（8 / 16方向） -->
+      <section class="grid-two">
+        <div class="card">
+          <div class="card-header">
+            <h2>好調群 vs 不調群（Cohen's d）</h2>
+            <div class="pill-group" id="cohensModeGroup">
+              <button class="pill active" data-val="all">全期間</button>
+              <button class="pill" data-val="recent_30d">直近30日</button>
+              <button class="pill" data-val="recent_50">直近50ラン</button>
+              <button class="pill" data-val="residual">成長残差</button>
+            </div>
+          </div>
+          <div id="factorInsight" class="insight-banner">-</div>
+          <div class="chart-wrap">
+            <canvas id="cohensChart"></canvas>
+          </div>
+          <div id="factorTableWrap" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header" style="flex-wrap: wrap;">
+            <h2>方向別バイアス</h2>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <div class="pill-group" id="dirOverlayGroup">
+                <button class="pill active" data-val="overall">全体</button>
+                <button class="pill" data-val="good_bad">好調vs不調</button>
+              </div>
+              <div class="pill-group" id="dirBinsGroup">
+                <button class="pill active" data-val="8">8方向</button>
+                <button class="pill" data-val="16">16方向</button>
+              </div>
+            </div>
+          </div>
+          <div id="biasInsight" class="insight-banner">-</div>
+          <div class="chart-wrap">
+            <canvas id="radarChart"></canvas>
+          </div>
+          <div id="biasTableWrap" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- 10分刻み崩れ検知 ＆ コンディション別クロス集計 -->
+      <section class="grid-two">
+        <div class="card">
+          <div class="card-header">
+            <h2>経過時間（10分刻み）推移</h2>
+            <span class="badge badge-warn">先行指標</span>
+          </div>
+          <div id="leadingAlerts" class="alert-list"></div>
+          <div class="chart-wrap">
+            <canvas id="fatigueChart"></canvas>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>コンディション別 クロス集計</h2>
+            <span class="badge badge-info">条件比較</span>
+          </div>
+          <div id="condBreakdownWrap" class="cond-breakdown"></div>
+        </div>
+      </section>
+
+      <!-- 感度・FOV・クロスヘア別比較 -->
+      <section class="card">
+        <div class="card-header">
+          <h2>感度（cm/360）・FOV・クロスヘア別 比較</h2>
+          <span class="badge badge-info">設定別集計</span>
+        </div>
+        <div class="grid-three" id="settingsCompareGrid"></div>
+      </section>
+
+      <!-- Phase 3: ラン内3分割（0-20s / 20-40s / 40-60s）＆ 30分自動グルーピング経過曲線 -->
+      <section class="grid-two">
+        <div class="card">
+          <div class="card-header">
+            <h2>ラン内3分割比較（序盤 / 中盤 / 終盤）</h2>
+            <span class="badge badge-info">0-20s / 20-40s / 40-60s</span>
+          </div>
+          <div id="inRunSegmentsWrap" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>自動セッション経過曲線（30分間隔区切り）</h2>
+            <span id="autoSessionBadge" class="badge badge-info">-</span>
+          </div>
+          <div class="chart-wrap" style="height: 210px; margin-bottom: 0;">
+            <canvas id="autoSessionChart"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- Phase 3: カテゴリ横断スキルプロファイル（週次／月次） -->
+      <section class="card">
+        <div class="card-header">
+          <h2>カテゴリ横断スキル推移（Track / Switch / Click）</h2>
+          <div class="pill-group" id="profileGranularityGroup">
+            <button class="pill active" data-val="weekly">週次</button>
+            <button class="pill" data-val="monthly">月次</button>
+          </div>
+        </div>
+        <div class="chart-wrap" style="height: 230px; margin-bottom: 0;">
+          <canvas id="categoryProfileChart"></canvas>
+        </div>
+      </section>
+
+      <!-- Phase 3: VALORANT 実戦統合（WASD/CTRL同期ズレ・前後3秒クリップ抽出・練習ギャップ比較） -->
+      <section class="card">
+        <div class="card-header" style="flex-wrap: wrap;">
+          <h2>VALORANT 実戦統合（WASD/CTRL 同期ズレ ＆ KovaaK's 品質ギャップ比較）</h2>
+          <span class="badge badge-info">Phase 3</span>
+        </div>
+        <div class="btn-row" style="margin-top: 0; margin-bottom: 12px; flex-wrap: wrap;">
+          <select id="valRawSelect" class="select-input select-sm" style="min-width: 240px;">
+            <option value="">Raw Input ログを選択...</option>
+          </select>
+          <label class="toggle-label">
+            <input type="checkbox" id="chkValSaveDb" />
+            実戦イベントとしてDBへ統合保存
+          </label>
+          <button id="btnAnalyzeValRaw" class="btn btn-primary btn-sm">WASD/CTRL 同期ズレ解析</button>
+        </div>
+
+        <div class="grid-two">
+          <div>
+            <div id="valSyncKpis" class="mini-kpi-grid" style="margin-bottom: 10px;"></div>
+            <div class="chart-wrap" style="height: 190px; margin-bottom: 0;">
+              <canvas id="valStopHistChart"></canvas>
+            </div>
+          </div>
+          <div>
+            <h3 style="font-size: 0.84rem; color: var(--cyan); margin-bottom: 6px;">KovaaK's vs VALORANT 操作品質ギャップ</h3>
+            <div id="valGapTableWrap" class="table-wrap" style="max-height: 160px; margin-bottom: 10px;"></div>
+            <div class="form-stack">
+              <label>
+                録画ファイルパス（イベント駆動で選択バースト前後3秒のみ抽出）
+                <input id="valVideoPath" type="text" class="text-input" placeholder="例: C:\Users\...\match.mp4" />
+              </label>
+              <div class="btn-row" style="margin-top: 0;">
+                <select id="valBurstSelect" class="select-input select-sm" style="flex: 1;">
+                  <option value="">先に同期ズレ解析を実行してください</option>
+                </select>
+                <button id="btnExtractValClip" class="btn btn-secondary btn-sm">前後3秒クリップ抽出</button>
+              </div>
+              <span id="valClipStatus" class="muted-text"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ================================================================ -->
+    <!-- Tab 3: Trajectory（ミクロ挙動検証） -->
+    <!-- ================================================================ -->
+    <div id="tab-trajectory" class="tab-panel">
+      <section class="card">
+        <div class="card-header" style="flex-wrap: wrap;">
+          <h2>3フェーズ軌跡 ＆ 速度プロファイル連動ビューア</h2>
+          <div class="traj-controls">
+            <select id="trajDirFilter" class="select-input select-sm">
+              <option value="ALL">方向: すべて</option>
+              <option value="E">E</option><option value="NE">NE</option>
+              <option value="N">N</option><option value="NW">NW</option>
+              <option value="W">W</option><option value="SW">SW</option>
+              <option value="S">S</option><option value="SE">SE</option>
+            </select>
+            <label class="toggle-label">
+              <input type="checkbox" id="chkGhostOverlay" />
+              好調ゴースト重ね合わせ（始点・終点正規化）
+            </label>
+          </div>
+        </div>
+
+        <div class="legend-inline" style="margin-bottom: 12px;">
+          <span><span class="dot dot-ballistic"></span>初動 (Ballistic)</span>
+          <span><span class="dot dot-micro"></span>微調整 (Micro)</span>
+          <span><span class="dot dot-confirm"></span>射撃 ±25ms (Confirm)</span>
+          <span><span class="dot dot-ghost"></span>好調ゴースト</span>
+        </div>
+
+        <div class="trajectory-layout">
+          <div class="event-list-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>方向</th>
+                  <th>直線率</th>
+                  <th>微調整</th>
+                  <th>ブレ</th>
+                  <th>結果</th>
+                </tr>
+              </thead>
+              <tbody id="recentEventsBody"></tbody>
+            </table>
+          </div>
+          <div class="canvas-panel">
+            <canvas id="trajCanvas" width="600" height="300"></canvas>
+            <div class="chart-wrap" style="height: 165px; margin-bottom: 0;">
+              <canvas id="velocityWaveChart"></canvas>
+            </div>
+            <div id="selectedEventMetrics" class="selected-metrics">
+              左の一覧からイベントを選択すると、3フェーズ軌跡と速度プロファイル波形を表示します。
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ================================================================ -->
+    <!-- Tab 4: HandCam（手元カメラ監視・ホーム内外比較・テンション2Dマップ） -->
+    <!-- ================================================================ -->
+    <div id="tab-handcam" class="tab-panel">
+      <section class="grid-two">
+        <!-- 左：MediaPipe GPU 30fps ライブ監視 ＆ ROMキャリブレーション -->
+        <div class="card">
+          <div class="card-header">
+            <h2>手元カメラ リアルタイム監視（MediaPipe GPU / 30fps）</h2>
+            <span id="hcBadge" class="badge badge-idle">停止中</span>
+          </div>
+          <div class="btn-row" style="margin-top: 0; margin-bottom: 8px; flex-wrap: wrap;">
+            <select id="hcDeviceSelect" class="select-input select-sm">
+              <option value="">カメラ読込中...</option>
+            </select>
+            <button id="btnHcDetect" class="btn btn-secondary btn-sm">カメラ検索</button>
+            <button id="btnHcStart" class="btn btn-primary btn-sm">カメラ開始 (30fps)</button>
+            <button id="btnHcStop" class="btn btn-danger btn-sm">停止</button>
+            <button id="btnHcMirror" class="btn btn-secondary btn-sm">左右反転: OFF</button>
+            <select id="hcOrientSelect" class="select-input select-sm" title="カメラ向き（手の向きから自動判別）">
+              <option value="auto">向き: 自動判別</option>
+              <option value="0">0° (下から腕)</option>
+              <option value="180">180° (上から腕)</option>
+              <option value="90">90° (右から腕)</option>
+              <option value="270">270° (左から腕)</option>
+            </select>
+          </div>
+
+          <div class="btn-row" style="margin-top: 0; margin-bottom: 8px; flex-wrap: wrap;">
+            <button id="btnHcSetHomeHere" class="btn btn-accent btn-sm">今の位置をホーム登録</button>
+            <button id="btnHcPadRoiMode" class="btn btn-secondary btn-sm">パッド範囲を選択</button>
+            <button id="btnHcPadRoiReset" class="btn btn-secondary btn-sm">範囲リセット</button>
+            <span id="hcHomeStatus" class="muted-text" style="font-size: 0.76rem;">プレビュークリックでホーム登録／「パッド範囲を選択」でドラッグ指定</span>
+          </div>
+
+          <div class="hc-preview-wrap" id="hcPreviewWrap">
+            <video id="hcVideo" playsinline muted class="hc-video hidden"></video>
+            <canvas id="hcOverlayCanvas" class="hc-overlay hidden"></canvas>
+            <div id="hcPreviewPlaceholder" class="hc-placeholder">
+              「カメラ開始 (30fps)」を押すと MediaPipe GPU 骨格追跡が始まります。<br/>
+              手を構えて「今の位置をホーム登録」（またはプレビューをクリック）で基準位置を登録できます。モニターで手が隠れた区間は Raw Input で自動補完されます。
+            </div>
+          </div>
+
+          <div class="hc-slider-row">
+            <label class="muted-text">ホーム半径: <strong id="hcRadiusVal">14%</strong></label>
+            <input id="hcRadiusSlider" type="range" min="0.03" max="0.30" step="0.01" value="0.14" style="flex:1;" />
+          </div>
+
+          <div id="hcLiveMetrics" class="selected-metrics" style="margin-top: 8px;">
+            カメラ停止中（ブラウザ内で 30fps 推論し、Raw Input 自動監視と時刻突合します）
+          </div>
+        </div>
+
+        <!-- 右：仮想マウスパッド 2D マップ ＆ ホーム内外5ゾーン比較 -->
+        <div style="display:flex; flex-direction:column; gap:18px;">
+          <div class="card">
+            <div class="card-header" style="flex-wrap: wrap;">
+              <h2>マウスパッド 2D 命中率・テンションマップ</h2>
+              <div class="pill-group" id="hcMapModeGroup">
+                <button class="pill active" data-val="hit">命中率</button>
+                <button class="pill" data-val="jerk">テンション(Jerk)</button>
+                <button class="pill" data-val="drift">射撃時ブレ</button>
+                <button class="pill" data-val="wrist">手首比率</button>
+              </div>
+            </div>
+            <canvas id="hcHeatmapCanvas" width="520" height="380" class="hc-heatmap-canvas"></canvas>
+            <div id="hcHeatmapHoverInfo" class="muted-text" style="font-size: 0.76rem; margin-top: 6px;">
+              セルにカーソルを乗せると、そのパッド位置の命中率・Jerk・手首比率の詳細を表示します（赤枠＝平均より命中率-10%以下の弱点エリア）。
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>ホームポジション内 vs ホーム外（5ゾーン比較）</h2>
+              <span id="hcZoneCountBadge" class="badge badge-info">0件</span>
+            </div>
+            <div id="hcZoneTableWrap" class="table-wrap" style="max-height: 220px;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 手首 vs 腕（Arm / Wrist）エイム比率ダッシュボード -->
+      <section class="grid-two">
+        <div class="card">
+          <div class="card-header">
+            <h2>手首 vs 腕（Arm / Wrist）距離帯別 寄与率</h2>
+            <span id="armWristSummaryBadge" class="badge badge-info">-</span>
+          </div>
+          <div class="chart-wrap" style="height: 210px; margin-bottom: 0;">
+            <canvas id="armWristBarChart"></canvas>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>スタイル別 成績比較（手首メイン / ハイブリッド / 腕メイン）</h2>
+            <span class="badge badge-info">Arm vs Wrist</span>
+          </div>
+          <div id="armWristTableWrap" class="table-wrap" style="max-height: 220px;"></div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ================================================================ -->
+  <!-- 右スライド設定ドロワー（普段は非表示） -->
+  <!-- ================================================================ -->
+  <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
+  <aside id="settingsDrawer" class="drawer">
+    <div class="drawer-header">
+      <h2>設定・データ管理</h2>
+      <button id="btnCloseDrawer" class="btn-icon">✕</button>
+    </div>
+
+    <div class="drawer-body">
+      <!-- 1. Raw Input ロガー -->
+      <div class="drawer-section">
+        <div class="card-header">
+          <h3>Raw Input ロガー</h3>
+          <span id="loggerBadge" class="badge badge-idle">停止中</span>
+        </div>
+        <p id="loggerDetail" class="muted-text"></p>
+        <div class="btn-row">
+          <button id="btnToggleWatch" class="btn btn-primary btn-sm">自動監視 ON</button>
+          <button id="btnManualRec" class="btn btn-secondary btn-sm">手動計測 開始</button>
+        </div>
+      </div>
+
+      <!-- 2. 計測・信号処理設定（Phase 1） -->
+      <div class="drawer-section">
+        <h3>計測・正規化設定</h3>
+        <div class="form-stack">
+          <label>
+            射撃トリガー（カンマ区切り：LMB, SPACE 等）
+            <input id="cfgFireTriggers" type="text" class="text-input" value="LMB" />
+          </label>
+          <div class="grid-two" style="gap: 8px;">
+            <label>
+              既定 cm/360
+              <input id="cfgDefaultCm" type="number" step="0.5" class="text-input" value="40" />
+            </label>
+            <label>
+              既定 DPI
+              <input id="cfgDefaultDpi" type="number" step="50" class="text-input" value="800" />
+            </label>
+          </div>
+          <label>
+            平滑化フィルタ
+            <select id="cfgSmoothing" class="select-input">
+              <option value="savgol">Savitzky-Golay (9ms / 次数3)</option>
+              <option value="butter">Butterworth ゼロ位相 (35Hz)</option>
+            </select>
+          </label>
+          <button id="btnSaveAppSettings" class="btn btn-primary btn-sm">計測設定を保存</button>
+        </div>
+      </div>
+
+      <!-- 3. KovaaK's Stats フォルダ -->
+      <div class="drawer-section">
+        <div class="card-header">
+          <h3>KovaaK's Stats フォルダ</h3>
+          <span id="scannerBadge" class="badge badge-idle">OFF</span>
+        </div>
+        <input id="statsDirInput" type="text" class="text-input" style="width: 100%; margin-bottom: 8px;" placeholder="statsフォルダパス" />
+        <div class="btn-row" style="flex-wrap: wrap;">
+          <button id="btnAutoDetectDir" class="btn btn-secondary btn-sm">自動検出</button>
+          <button id="btnSaveDir" class="btn btn-secondary btn-sm">パス保存</button>
+          <button id="btnScanNow" class="btn btn-primary btn-sm">今すぐスキャン</button>
+          <button id="btnToggleAutoScan" class="btn btn-accent btn-sm">自動スキャン ON</button>
+        </div>
+        <p id="scannerSummary" class="muted-text" style="margin-top: 8px;"></p>
+      </div>
+
+      <!-- 4. デバイス／環境変更マイルストーン（推移グラフに縦破線表示） -->
+      <div class="drawer-section">
+        <h3>デバイス／環境変更マイルストーン</h3>
+        <div class="form-stack">
+          <div class="grid-two" style="gap: 8px;">
+            <label>
+              日付
+              <input id="msDate" type="date" class="text-input" />
+            </label>
+            <label>
+              種別
+              <select id="msCategory" class="select-input">
+                <option value="device">マウス変更</option>
+                <option value="pad">パッド変更</option>
+                <option value="skate">ソール変更</option>
+                <option value="sens">感度変更</option>
+                <option value="other">その他</option>
+              </select>
+            </label>
+          </div>
+          <label>
+            ラベル（例: Artisan Zeroへ変更）
+            <input id="msLabel" type="text" class="text-input" placeholder="変更内容を入力" />
+          </label>
+          <button id="btnAddMilestone" class="btn btn-primary btn-sm">マイルストーン追加</button>
+        </div>
+        <div id="milestonesList" style="margin-top: 8px; display: flex; flex-direction: column; gap: 5px;"></div>
+      </div>
+
+      <!-- 5. 手動取込・エクスポート・メンテナンス -->
+      <div class="drawer-section">
+        <h3>手動取込・エクスポート・圧縮</h3>
+        <div class="btn-row" style="flex-wrap: wrap;">
+          <button id="btnOpenImport" class="btn btn-secondary btn-sm">手動CSV/ログ取込</button>
+          <button id="btnDrawerJson" class="btn btn-secondary btn-sm">分析JSON保存</button>
+          <button id="btnDrawerCsv" class="btn btn-secondary btn-sm">イベントCSV保存</button>
+          <button id="btnCompressRaw" class="btn btn-secondary btn-sm">古いRawログをgzip圧縮</button>
+        </div>
+      </div>
+
+      <!-- 5. デモデータ管理 -->
+      <div class="drawer-section">
+        <h3>デモデータ</h3>
+        <div class="btn-row">
+          <button id="btnSeedDemo" class="btn btn-secondary btn-sm">デモデータ生成</button>
+          <button id="btnClearDemo" class="btn btn-secondary btn-sm">デモ削除</button>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- AI相談プロンプト生成モーダル -->
+  <div id="promptModal" class="modal hidden">
+    <div class="modal-content" style="width: 720px; max-width: 95vw;">
+      <div class="card-header">
+        <h2>AI相談用プロンプト ＆ ファイル出力</h2>
+        <button id="btnClosePrompt" class="btn-icon">✕</button>
+      </div>
+      <div class="btn-row" style="margin-top: 0; margin-bottom: 10px; justify-content: space-between; flex-wrap: wrap;">
+        <div class="pill-group" id="promptTemplateGroup">
+          <button class="pill active" data-val="full">総合分析</button>
+          <button class="pill" data-val="latest">直前プレイ</button>
+          <button class="pill" data-val="condition">好調再現・疲労</button>
+        </div>
+        <button id="btnCopyPrompt" class="btn btn-accent btn-sm">クリップボードにコピー</button>
+      </div>
+      <textarea id="promptTextarea" class="text-input" rows="15" style="width: 100%; font-family: Consolas, monospace; font-size: 0.8rem; line-height: 1.5; resize: vertical;"></textarea>
+      <div class="btn-row" style="justify-content: space-between; flex-wrap: wrap;">
+        <div class="btn-row" style="margin-top: 0;">
+          <button id="btnDownloadAiJson" class="btn btn-primary btn-sm">AI添付用 JSON（生ログ込み）</button>
+          <button id="btnDownloadEventsCsv" class="btn btn-secondary btn-sm">イベント詳細 CSV</button>
+        </div>
+        <span id="promptStatus" class="muted-text"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 手動 CSV / Raw Input 取込モーダル -->
+  <div id="importModal" class="modal hidden">
+    <div class="modal-content">
+      <div class="card-header">
+        <h2>KovaaK's CSV ＆ Raw Input ログ取り込み</h2>
+        <button id="btnCloseImport" class="btn-icon">✕</button>
+      </div>
+      <form id="importForm" class="import-form">
+        <label>
+          KovaaK's Stats CSV（必須）
+          <input type="file" name="csv_file" accept=".csv" required />
+        </label>
+        <label>
+          Raw Input ログ JSONL（任意）
+          <input type="file" name="raw_log_file" accept=".jsonl,.json" />
+        </label>
+        <div class="btn-row">
+          <button type="submit" class="btn btn-primary btn-sm">取り込んで解析</button>
+          <span id="importStatus" class="muted-text"></span>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+  <script type="module" src="/static/handcam_mp.js"></script>
+</body>
+</html>

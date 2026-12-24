@@ -1,0 +1,9 @@
+fastapi>=0.115.0
+uvicorn>=0.32.0
+python-multipart>=0.0.12
+numpy>=2.0.0
+scipy>=1.14.0
+psutil>=6.0.0
+pydantic>=2.9.0
+# Phase 3 (VALORANT 録画解析拡張用・任意)
+# opencv-python>=4.10.0

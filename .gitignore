@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+
+# ユーザー固有データ（DB・操作ログ・手元カメラログ・静止画・個人設定）
+data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.jsonl
+*.jsonl.gz
+
+# 動画・一時ファイル・環境変数
+*.mp4
+*.mkv
+*.avi
+.env
+.env.*
+.DS_Store
+Thumbs.db
