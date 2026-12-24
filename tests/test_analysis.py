@@ -1062,13 +1062,19 @@ class TestAimAnalyzer(unittest.TestCase):
                 "aim_analyzer.parsers.kovaaks_scanner.parse_kovaaks_csv",
                 side_effect=ValueError("broken csv"),
             ):
-                s1 = watcher.scan_now()
+                s1 = watcher.scan_now(retry_failed=False)
                 self.assertEqual(len(s1.errors), 1)
-                # 2回目は失敗キャッシュでスキップされ errors=0
-                s2 = watcher.scan_now()
+                self.assertEqual(s1.skipped_failed, 0)
+                # 自動スキャン2回目は失敗キャッシュで隔離され errors=0, skipped_failed=1
+                s2 = watcher.scan_now(retry_failed=False)
                 self.assertEqual(len(s2.errors), 0)
+                self.assertEqual(s2.skipped_failed, 1)
+                # 手動スキャン（既定 retry_failed=True）は隔離を解除して再試行すること
+                s_retry = watcher.scan_now()
+                self.assertEqual(len(s_retry.errors), 1)
+                self.assertEqual(s_retry.skipped_failed, 0)
 
-            # ファイルを正常内容で上書き（size/mtime変更）すると自動で再試行・取り込み成功
+            # ファイルを正常内容で上書き（size/mtime変更）すると自動スキャンでも再試行・取り込み成功
             bad_csv.write_text(
                 "Kill #,Timestamp,Bot,Weapon,TTK,Shots,Hits,Accuracy\n"
                 "1,00:00:01.000,bot,gun,0.4,1,1,1.0\n\n"
@@ -1077,6 +1083,20 @@ class TestAimAnalyzer(unittest.TestCase):
             )
             st = bad_csv.stat()
             os.utime(bad_csv, (st.st_atime, st.st_mtime + 5))
+            # 一時エラー（イベント生成失敗）は恒常隔離されず、手動スキャンで即回復できること
+            with patch(
+                "aim_analyzer.parsers.kovaaks_scanner._find_matching_raw_samples",
+                return_value=("s_tmp", [{"t": 1, "type": "move", "dx": 5, "dy": 0}]),
+            ), patch(
+                "aim_analyzer.parsers.kovaaks_scanner.build_unified_events",
+                side_effect=RuntimeError("transient error"),
+            ):
+                s_tr = watcher.scan_now(retry_failed=False)
+                self.assertEqual(len(s_tr.errors), 1)
+                self.assertEqual(len(watcher._failed_file_sigs), 0)
+                s_tr2 = watcher.scan_now(retry_failed=False)
+                self.assertEqual(s_tr2.deferred_recent, 1)
+
             s3 = watcher.scan_now()
             self.assertEqual(s3.imported_runs, 1)
             self.assertEqual(len(s3.errors), 0)

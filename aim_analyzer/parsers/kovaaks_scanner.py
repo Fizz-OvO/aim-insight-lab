@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import os
 import threading
 import time
@@ -31,6 +32,7 @@ class ScanSummary:
     total_csv_found: int = 0
     imported_runs: int = 0
     skipped_existing: int = 0
+    skipped_failed: int = 0
     deferred_recent: int = 0
     matched_raw_runs: int = 0
     inserted_events: int = 0
@@ -43,6 +45,7 @@ class ScanSummary:
             "total_csv_found": self.total_csv_found,
             "imported_runs": self.imported_runs,
             "skipped_existing": self.skipped_existing,
+            "skipped_failed": self.skipped_failed,
             "deferred_recent": self.deferred_recent,
             "matched_raw_runs": self.matched_raw_runs,
             "inserted_events": self.inserted_events,
@@ -111,6 +114,7 @@ def scan_kovaaks_stats_folder(
     max_files: int = 500,
     min_file_age_sec: float = 0.0,
     failed_file_sigs: Optional[dict[str, tuple[int, int]]] = None,
+    transient_backoff: Optional[dict[str, float]] = None,
 ) -> ScanSummary:
     """
     指定された KovaaK's Stats フォルダ内の `*Stats.csv` をスキャンし、
@@ -151,7 +155,13 @@ def scan_kovaaks_stats_folder(
         if failed_file_sigs is not None:
             prev_sig = failed_file_sigs.get(resolved_key)
             if prev_sig == (st.st_mtime_ns, st.st_size):
-                # 同一サイズ・更新時刻で既に失敗済みの壊れたCSVはスキップ（更新されれば自動再試行）
+                # 同一サイズ・更新時刻で既にパース失敗済みの壊れたCSVは隔離スキップ（更新または手動スキャンで再試行）
+                summary.skipped_failed += 1
+                continue
+        if transient_backoff is not None:
+            retry_after = transient_backoff.get(resolved_key, 0.0)
+            if now_sec < retry_after:
+                summary.deferred_recent += 1
                 continue
         if min_file_age_sec > 0.0 and (now_sec - st.st_mtime) < min_file_age_sec:
             summary.deferred_recent += 1
@@ -177,6 +187,8 @@ def scan_kovaaks_stats_folder(
             if failed_file_sigs is not None and file_sig is not None:
                 failed_file_sigs[resolved_key] = file_sig
             continue
+        if failed_file_sigs is not None:
+            failed_file_sigs.pop(resolved_key, None)
 
         if parsed.run_id in existing_run_ids:
             summary.skipped_existing += 1
@@ -245,12 +257,15 @@ def scan_kovaaks_stats_folder(
                 sessions_cache = db.list_sessions(limit=200)
         except Exception as exc:
             summary.errors.append(f"{csv_path.name}: {exc}")
-            if failed_file_sigs is not None and file_sig is not None:
-                failed_file_sigs[resolved_key] = file_sig
+            # Raw突合・DB登録等の一時エラーは恒常隔離せず60秒クールダウン後に自動再試行
+            if transient_backoff is not None:
+                transient_backoff[resolved_key] = time.time() + 60.0
             continue
 
         if failed_file_sigs is not None:
             failed_file_sigs.pop(resolved_key, None)
+        if transient_backoff is not None:
+            transient_backoff.pop(resolved_key, None)
         existing_run_ids.add(parsed.run_id)
         existing_paths.add(resolved_key)
         summary.imported_runs += 1
@@ -291,6 +306,7 @@ class KovaaksFolderWatcher:
         self._last_summary: Optional[ScanSummary] = None
         self._last_dir_sig: Optional[tuple[Any, ...]] = None
         self._failed_file_sigs: dict[str, tuple[int, int]] = {}
+        self._transient_backoff: dict[str, float] = {}
 
     @property
     def is_watching(self) -> bool:
@@ -300,16 +316,21 @@ class KovaaksFolderWatcher:
         with self._lock:
             self.stats_dir = stats_dir.strip()
 
-    def scan_now(self, min_file_age_sec: float = 0.0) -> ScanSummary:
+    def scan_now(self, min_file_age_sec: float = 0.0, retry_failed: bool = True) -> ScanSummary:
         """手動または即時に1回スキャンを実行する（同時実行は排他制御）。"""
         with self._scan_lock:
             with self._lock:
                 target = self.stats_dir
+            if retry_failed:
+                self._failed_file_sigs.clear()
+                self._transient_backoff.clear()
+                self._last_dir_sig = None
             summary = scan_kovaaks_stats_folder(
                 target,
                 db=self.db,
                 min_file_age_sec=min_file_age_sec,
                 failed_file_sigs=self._failed_file_sigs,
+                transient_backoff=self._transient_backoff,
             )
             self._last_summary = summary
             if self.on_scan:
@@ -336,9 +357,9 @@ class KovaaksFolderWatcher:
             return None
         try:
             st = p.stat()
-            top_meta: list[tuple[int, int, str]] = []
+            top_heap: list[tuple[int, int, str]] = []
             cnt = 0
-            # os.scandir でディレクトリ列挙とメタ情報取得を軽量化（Windowsでは追加stat不要）
+            # os.scandir + サイズ3最小ヒープで全件ソートを避け O(N) 時間・O(1) メモリで最新3件を抽出
             with os.scandir(p) as it:
                 for entry in it:
                     if not entry.name.endswith("Stats.csv"):
@@ -346,11 +367,15 @@ class KovaaksFolderWatcher:
                     cnt += 1
                     try:
                         cst = entry.stat()
-                        top_meta.append((cst.st_mtime_ns, cst.st_size, entry.name))
+                        item = (cst.st_mtime_ns, cst.st_size, entry.name)
                     except OSError:
                         continue
-            top_meta.sort(reverse=True)
-            return (str(p.resolve()), st.st_mtime_ns, cnt, tuple(top_meta[:3]))
+                    if len(top_heap) < 3:
+                        heapq.heappush(top_heap, item)
+                    elif item > top_heap[0]:
+                        heapq.heappushpop(top_heap, item)
+            top3 = tuple(sorted(top_heap, reverse=True))
+            return (str(p.resolve()), st.st_mtime_ns, cnt, top3)
         except OSError:
             return None
 
@@ -360,8 +385,8 @@ class KovaaksFolderWatcher:
                 try:
                     sig = self._dir_signature(self.stats_dir)
                     if sig is not None and sig != self._last_dir_sig:
-                        summary = self.scan_now(min_file_age_sec=1.5)
-                        # 待機中CSVが無ければ署名を確定（恒常エラーCSVは _failed_file_sigs で隔離済み）
+                        summary = self.scan_now(min_file_age_sec=1.5, retry_failed=False)
+                        # 待機中CSVや一時エラー待機が無ければ署名を確定（恒常パースエラーは隔離済み）
                         if summary.deferred_recent == 0:
                             self._last_dir_sig = sig
                 except Exception as exc:
