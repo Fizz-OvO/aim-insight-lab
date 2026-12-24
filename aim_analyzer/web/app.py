@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import re
@@ -75,7 +76,19 @@ _ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_\-]")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._\-]")
 APP_SESSION_TOKEN = secrets.token_urlsafe(32)
-APP_ASSET_VERSION = APP_SESSION_TOKEN[:8]
+
+
+def _compute_static_asset_version() -> str:
+    """静的ファイル内容から非秘密のキャッシュバスター（SHA-256先頭8桁）を算出する。"""
+    h = hashlib.sha256()
+    for name in ("styles.css", "app.js", "handcam_mp.js"):
+        p = STATIC_DIR / name
+        if p.exists():
+            h.update(p.read_bytes())
+    return h.hexdigest()[:8]
+
+
+APP_ASSET_VERSION = _compute_static_asset_version()
 
 MAX_CSV_UPLOAD_BYTES = 20 * 1024 * 1024       # 20 MB
 MAX_RAW_UPLOAD_BYTES = 100 * 1024 * 1024      # 100 MB
@@ -176,23 +189,30 @@ async def _local_security_middleware(request: Request, call_next):
 
         orig_receive = request._receive
         received_bytes = 0
+        too_large = False
 
         async def _limited_receive():
-            nonlocal received_bytes
+            nonlocal received_bytes, too_large
             msg = await orig_receive()
             if msg.get("type") == "http.request":
                 body = msg.get("body") or b""
                 received_bytes += len(body)
                 if received_bytes > max_bytes:
+                    too_large = True
                     raise _PayloadTooLargeError()
             return msg
 
         request._receive = _limited_receive
+    else:
+        too_large = False
 
     try:
-        return await call_next(request)
+        response = await call_next(request)
     except _PayloadTooLargeError:
         return JSONResponse(status_code=413, content={"detail": "Payload too large"})
+    if too_large:
+        return JSONResponse(status_code=413, content={"detail": "Payload too large"})
+    return response
 
 db = AimDatabase()
 handcam = HandCamTracker()
@@ -336,6 +356,7 @@ def index() -> HTMLResponse:
         html = html.replace("</head>", f"  {meta_tag}\n</head>", 1)
     else:
         html = meta_tag + html
+    html = html.replace('href="/static/styles.css"', f'href="/static/styles.css?v={APP_ASSET_VERSION}"')
     html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={APP_ASSET_VERSION}"')
     html = html.replace('src="/static/handcam_mp.js"', f'src="/static/handcam_mp.js?v={APP_ASSET_VERSION}"')
     return HTMLResponse(

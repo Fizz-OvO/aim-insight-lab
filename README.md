@@ -72,7 +72,7 @@ python -m unittest discover -s tests -v
   - 悪性Webサイト経由の DNS Rebinding / CSRF（`Host` / `Origin` / `Referer` 検証 ＋ 起動時ワンタイムトークン `X-AIM-Token` の状態変更API必須化）
   - 巨大ペイロードによるメモリ・ディスク圧迫（受信前の `Content-Length` およびストリーム累計バイト数上限 `413`）
   - アップロードファイル名・`session_id` のパストラバーサル、HTMLエスケープによる XSS
-- **信頼境界（非対象）**:
+- **信頼境界（非対象 ＆ 制約）**:
   - 同一 Windows アカウント権限で動作するローカルプロセス（同アカウントならローカルの `data/aim_analyzer.db` を直接参照できるため、ログイン認証画面は設けていません）
-  - `start_aim_analyzer.bat` の管理者権限昇格は、Windows UIPI の制約により管理者権限ゲーム（KovaaK's / VALORANT 等）の最前面時に `WM_INPUT` を取得するために使用します。
+  - `start_aim_analyzer.bat` の管理者権限昇格は、Windows UIPI の制約により管理者権限ゲーム（KovaaK's / VALORANT 等）の最前面時に `WM_INPUT` を取得するために使用します。サーバープロセス自体が管理者権限で動作するため、同一PC上の標準権限プロセスとの権限境界は存在します（API に任意コマンド実行や任意パス操作は設けておらず、影響範囲は `data/` 内のツールデータに限定されます。将来的な完全分離にはロガーのみ昇格する2プロセス分離が必要です）。
 

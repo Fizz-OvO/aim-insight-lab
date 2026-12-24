@@ -1015,6 +1015,92 @@ class TestAimAnalyzer(unittest.TestCase):
             restored = load_raw_jsonl(shuffled_p)
             self.assertEqual([r["seq"] for r in restored], sorted(seqs))
 
+    def test_phase_r4_regressions(self) -> None:
+        """Phase R4 回帰テスト: 非秘密キャッシュバスター・chunked 413・Watcher壊れCSV隔離・Cohen's d非対称群割合。"""
+        import os
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from aim_analyzer.parsers.kovaaks_scanner import KovaaksFolderWatcher
+        from aim_analyzer.web.app import APP_ASSET_VERSION, APP_SESSION_TOKEN, app as fastapi_app
+
+        # 1) APP_ASSET_VERSION がセッショントークン断片を含まず、CSS/JSすべてに付与されること
+        self.assertNotIn(APP_ASSET_VERSION, APP_SESSION_TOKEN)
+        client = TestClient(fastapi_app)
+        r_home = client.get("/", headers={"host": "127.0.0.1:8000"})
+        self.assertIn(f"/static/styles.css?v={APP_ASSET_VERSION}", r_home.text)
+        self.assertNotIn(APP_SESSION_TOKEN[:8], r_home.text.replace(APP_SESSION_TOKEN, ""))
+
+        # 2) chunked（Content-Lengthなし）で2MB超のボディを送ったとき 400 ではなく 413 を返すこと
+        def _big_stream():
+            yield b'{"note":"'
+            for _ in range(40):
+                yield b"a" * 65536
+            yield b'"}'
+
+        r_chunked = client.post(
+            "/api/settings",
+            content=_big_stream(),
+            headers={
+                "host": "127.0.0.1:8000",
+                "x-aim-token": APP_SESSION_TOKEN,
+                "content-type": "application/json",
+            },
+        )
+        self.assertEqual(r_chunked.status_code, 413)
+
+        # 3) Watcher: 壊れたCSVは同一(mtime, size)で隔離されて2回目はスキップされ、上書き修復で自動再試行されること
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sdir = tmp / "stats"
+            sdir.mkdir()
+            bad_csv = sdir / "broken - Challenge - 2026.12.24-21.00.00 Stats.csv"
+            bad_csv.write_text("bad", encoding="utf-8")
+            db = AimDatabase(tmp / "bad_iso.db")
+            watcher = KovaaksFolderWatcher(db=db, stats_dir=str(sdir))
+
+            with patch(
+                "aim_analyzer.parsers.kovaaks_scanner.parse_kovaaks_csv",
+                side_effect=ValueError("broken csv"),
+            ):
+                s1 = watcher.scan_now()
+                self.assertEqual(len(s1.errors), 1)
+                # 2回目は失敗キャッシュでスキップされ errors=0
+                s2 = watcher.scan_now()
+                self.assertEqual(len(s2.errors), 0)
+
+            # ファイルを正常内容で上書き（size/mtime変更）すると自動で再試行・取り込み成功
+            bad_csv.write_text(
+                "Kill #,Timestamp,Bot,Weapon,TTK,Shots,Hits,Accuracy\n"
+                "1,00:00:01.000,bot,gun,0.4,1,1,1.0\n\n"
+                "Kills:,1\nFight Time:,30.0\nScore:,150.0\nScenario:,broken\n",
+                encoding="utf-8",
+            )
+            st = bad_csv.stat()
+            os.utime(bad_csv, (st.st_atime, st.st_mtime + 5))
+            s3 = watcher.scan_now()
+            self.assertEqual(s3.imported_runs, 1)
+            self.assertEqual(len(s3.errors), 0)
+
+        # 4) Cohen's d: 好調群4ラン(40%) / 不調群3ラン(30%) の非対称分割で good_tail_pct / bad_tail_pct が分離されること
+        scores_asym = [100, 100, 100, 150, 160, 170, 200, 200, 200, 200]
+        evs_asym = [
+            {
+                "event_id": f"ea_{i}",
+                "run_id": f"ra_{i}",
+                "scenario": "sc_asym",
+                "timestamp_ms": 1000 + i * 1000,
+                "run_score": float(sc),
+                "path_efficiency": 0.70 + (0.20 if sc >= 200 else 0.0) + i * 0.005,
+            }
+            for i, sc in enumerate(scores_asym)
+        ]
+        gvb_asym = compute_good_vs_bad_factors(evs_asym, mode="recent_50")
+        self.assertTrue(gvb_asym["ready"])
+        self.assertEqual(gvb_asym["good_tail_pct"], 40)
+        self.assertEqual(gvb_asym["bad_tail_pct"], 30)
+        self.assertIn("上位40%", gvb_asym["top_summary"])
+        self.assertIn("下位30%", gvb_asym["top_summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

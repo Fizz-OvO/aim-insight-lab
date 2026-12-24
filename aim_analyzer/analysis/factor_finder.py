@@ -518,7 +518,8 @@ def compute_good_vs_bad_factors(
 
     ranking.sort(key=lambda r: r["abs_d"], reverse=True)
     overall_low = min(len(good_run_ids), len(bad_run_ids)) < 5
-    effective_tail_pct = int(round((len(good_run_ids) / max(1, len(run_records))) * 100.0))
+    good_tail_pct = int(round((len(good_run_ids) / max(1, len(run_records))) * 100.0))
+    bad_tail_pct = int(round((len(bad_run_ids) / max(1, len(run_records))) * 100.0))
     mode_labels = {
         "all": "全期間",
         "recent_30d": "直近30日",
@@ -527,7 +528,7 @@ def compute_good_vs_bad_factors(
     }
     top_summary = (
         f"[{mode_labels.get(mode, mode)}] 最大効果量: {ranking[0]['label']} "
-        f"(d = {ranking[0]['cohens_d']:+.2f} / 上位{effective_tail_pct}% {len(good_run_ids)}ラン vs 下位{effective_tail_pct}% {len(bad_run_ids)}ラン)"
+        f"(d = {ranking[0]['cohens_d']:+.2f} / 上位{good_tail_pct}% {len(good_run_ids)}ラン vs 下位{bad_tail_pct}% {len(bad_run_ids)}ラン)"
         + (" ※参考値(ラン数<5)" if overall_low else "")
         if ranking
         else "有意な差分が検出されませんでした。"
@@ -539,7 +540,9 @@ def compute_good_vs_bad_factors(
         "unit_level": "run",
         "unit_mode": unit_mode,
         "total_runs": len(run_records),
-        "effective_tail_pct": effective_tail_pct,
+        "effective_tail_pct": good_tail_pct,
+        "good_tail_pct": good_tail_pct,
+        "bad_tail_pct": bad_tail_pct,
         "good_count": len(good_run_ids),
         "bad_count": len(bad_run_ids),
         "good_event_count": good_event_count,
