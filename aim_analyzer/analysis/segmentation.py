@@ -322,9 +322,13 @@ def segment_raw_input(
             )
             prev_shot_end = shot_ts + on_shot_win
 
-    # 2) トラッキング系シナリオ（クリックが極端に少ない場合）の固定窓セグメント化
-    #    クリック由来イベントと時間重複しないよう、固定窓モードへ排他切替する
-    if len(segments) < 3:
+    # 2) トラッキング系シナリオ（クリックが0〜1回かつ移動区間が1.5秒以上の場合）の固定窓セグメント化
+    #    単発クリック2回以上の短いタップランはクリック由来イベントをそのまま保持する
+    total_move_span_ms = int(moves[-1]["t"]) - int(moves[0]["t"]) if len(moves) >= 2 else 0
+    should_use_tracking_windows = (len(segments) == 0) or (
+        len(segments) <= 1 and total_move_span_ms >= 1500
+    )
+    if should_use_tracking_windows:
         tracking_segments: list[AimSegment] = []
         first_t = int(moves[0]["t"])
         last_t = int(moves[-1]["t"])

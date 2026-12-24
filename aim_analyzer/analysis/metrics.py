@@ -422,10 +422,30 @@ def build_unified_events(
     cond_tags = tags or ConditionTags()
     events: list[UnifiedAimEvent] = []
 
-    # KovaaK's のキル行がある場合、タイムスタンプ近傍で1対1消費しつつ命中・TTKを紐付け
+    # KovaaK's のキル行がある場合、linear_sum_assignment で総時間誤差最小の1対1割当を行う
     kill_rows = kovaaks_run.kill_rows if kovaaks_run else []
-    used_kill_indices: set[int] = set()
     kill_match_tol_sec = 0.6 if is_hold_fire else 0.25
+    assigned_kill_by_seg: dict[int, int] = {}
+
+    if kill_rows and segments and kovaaks_run is not None:
+        from scipy.optimize import linear_sum_assignment
+
+        first_k_sec = kill_rows[0].timestamp_sec
+        base_offset = first_k_sec if first_k_sec > 3600.0 else 0.0
+        n_seg = len(segments)
+        n_kill = len(kill_rows)
+        big_cost = 1e6
+        cost_mat = np.full((n_seg, n_kill), big_cost, dtype=np.float64)
+        for si, seg in enumerate(segments):
+            rel_sec = (seg.shot_ts_ms - kovaaks_run.started_at_ms) / 1000.0
+            for ki, kr in enumerate(kill_rows):
+                diff = abs((kr.timestamp_sec - base_offset) - rel_sec)
+                if diff <= kill_match_tol_sec:
+                    cost_mat[si, ki] = diff
+        row_ind, col_ind = linear_sum_assignment(cost_mat)
+        for si, ki in zip(row_ind, col_ind):
+            if cost_mat[si, ki] <= kill_match_tol_sec:
+                assigned_kill_by_seg[int(si)] = int(ki)
 
     for idx, seg in enumerate(segments):
         metrics, trajectory = compute_9_metrics(
@@ -443,21 +463,8 @@ def build_unified_events(
         run_score = kovaaks_run.score if kovaaks_run else None
 
         if kill_rows:
-            rel_sec = (seg.shot_ts_ms - kovaaks_run.started_at_ms) / 1000.0  # type: ignore[union-attr]
-            # KovaaK's の kill timestamp が壁時計秒（例: 16:41:26 = 60086s）の場合は先頭基準で相対化
-            first_k_sec = kill_rows[0].timestamp_sec
-            base_offset = first_k_sec if first_k_sec > 3600.0 else 0.0
-            best_ki: Optional[int] = None
-            best_diff = kill_match_tol_sec + 1.0
-            for ki, kr in enumerate(kill_rows):
-                if ki in used_kill_indices:
-                    continue
-                d = abs((kr.timestamp_sec - base_offset) - rel_sec)
-                if d < best_diff:
-                    best_diff = d
-                    best_ki = ki
-            if best_ki is not None and best_diff <= kill_match_tol_sec:
-                used_kill_indices.add(best_ki)
+            best_ki = assigned_kill_by_seg.get(idx)
+            if best_ki is not None:
                 nearest = kill_rows[best_ki]
                 event_accuracy = round(float(nearest.accuracy), 4)
                 hit = nearest.accuracy >= 0.99 if nearest.shots > 0 else (nearest.hits > 0)

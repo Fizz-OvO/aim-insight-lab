@@ -1,6 +1,28 @@
 // AIM Insight Lab Phase 2 フロントエンドコントローラ
 
 const $ = (id) => document.getElementById(id);
+
+// 起動時セッション・トークンを同一オリジンの状態変更リクエストへ自動付与
+(function installAimTokenFetch() {
+  const meta = document.querySelector('meta[name="aim-token"]');
+  const token = meta ? meta.getAttribute("content") : "";
+  if (!token || typeof window.fetch !== "function") return;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    const url = typeof input === "string" ? input : input?.url || "";
+    const method = (init?.method || (typeof input !== "string" && input?.method) || "GET").toUpperCase();
+    const isSameOrigin = url.startsWith("/") || url.startsWith(window.location.origin);
+    if (isSameOrigin && ["POST", "PUT", "DELETE", "PATCH"].includes(method)) {
+      const nextInit = { ...(init || {}) };
+      const headers = new Headers(nextInit.headers || (typeof input !== "string" ? input?.headers : undefined) || {});
+      if (!headers.has("X-AIM-Token")) headers.set("X-AIM-Token", token);
+      nextInit.headers = headers;
+      return origFetch(input, nextInit);
+    }
+    return origFetch(input, init);
+  };
+})();
+
 const esc = (v) =>
   String(v ?? "")
     .replace(/&/g, "&amp;")
@@ -171,7 +193,11 @@ function updateHeaderStatus(data) {
     txt.textContent = `記録中 (${data.logger_status.event_count.toLocaleString()})`;
   } else if (evs > 0) {
     dot.className = "s-dot s-dot-ok";
-    txt.textContent = `${runs}ラン / ${evs}イベント`;
+    const tr = data.truncation;
+    txt.textContent =
+      tr && tr.is_truncated
+        ? `${runs}ラン / 最新${tr.loaded.toLocaleString()}/${tr.total.toLocaleString()}件`
+        : `${runs}ラン / ${evs}イベント`;
   } else {
     dot.className = "s-dot s-dot-warn";
     txt.textContent = `${runs}ラン / Raw未記録`;

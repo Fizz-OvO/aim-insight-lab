@@ -343,9 +343,30 @@ class AimDatabase:
         self,
         run: RunRecord,
         events: list[UnifiedAimEvent],
+        session: Optional[SessionRecord] = None,
     ) -> int:
-        """ランと紐づくイベント群を単一トランザクションで原子的に登録する。"""
+        """セッション（任意）・ラン・紐づくイベント群を単一トランザクションで原子的に登録・置換する。"""
         with self.connect() as conn:
+            if session is not None:
+                conn.execute(
+                    """
+                    INSERT INTO sessions (session_id, source, app_name, started_at_ms, ended_at_ms, tags_json, raw_log_path)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(session_id) DO UPDATE SET
+                        ended_at_ms = COALESCE(excluded.ended_at_ms, sessions.ended_at_ms),
+                        tags_json = excluded.tags_json,
+                        raw_log_path = COALESCE(excluded.raw_log_path, sessions.raw_log_path)
+                    """,
+                    (
+                        session.session_id,
+                        session.source,
+                        session.app_name,
+                        session.started_at_ms,
+                        session.ended_at_ms,
+                        json.dumps(session.tags.to_dict(), ensure_ascii=False),
+                        session.raw_log_path,
+                    ),
+                )
             conn.execute(
                 """
                 INSERT INTO runs (
@@ -376,6 +397,8 @@ class AimDatabase:
                     json.dumps(run.extra, ensure_ascii=False),
                 ),
             )
+            # 再登録時に旧イベントが残らないよう既存イベントを削除してから挿入
+            conn.execute("DELETE FROM events WHERE run_id = ?", (run.run_id,))
             for ev in events:
                 self._insert_event_row(conn, ev, run_id=run.run_id)
         return len(events)
@@ -484,6 +507,40 @@ class AimDatabase:
             for ev in events:
                 self._insert_event_row(conn, ev, run_id=run_id)
         return len(events)
+
+    def count_events(
+        self,
+        scenario: Optional[str] = None,
+        source: Optional[str] = None,
+        session_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        start_ms: Optional[int] = None,
+        end_ms: Optional[int] = None,
+    ) -> int:
+        """フィルタ条件に一致するイベント総件数を返す（切り捨て検知用）。"""
+        query = "SELECT COUNT(*) FROM events WHERE 1=1"
+        params: list[Any] = []
+        if scenario:
+            query += " AND scenario = ?"
+            params.append(scenario)
+        if source:
+            query += " AND source = ?"
+            params.append(source)
+        if session_id:
+            query += " AND session_id = ?"
+            params.append(session_id)
+        if run_id:
+            query += " AND run_id = ?"
+            params.append(run_id)
+        if start_ms is not None:
+            query += " AND timestamp_ms >= ?"
+            params.append(int(start_ms))
+        if end_ms is not None:
+            query += " AND timestamp_ms <= ?"
+            params.append(int(end_ms))
+        with self.connect() as conn:
+            row = conn.execute(query, params).fetchone()
+        return int(row[0]) if row else 0
 
     def query_events(
         self,

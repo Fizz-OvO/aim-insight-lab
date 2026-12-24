@@ -776,6 +776,145 @@ class TestAimAnalyzer(unittest.TestCase):
         self.assertGreaterEqual(len(segs_tr), 2)
         self.assertTrue(all(s.is_tracking for s in segs_tr))
 
+    def test_phase_r1_r2_regressions(self) -> None:
+        """Phase R1/R2 回帰テスト: トークン・容量上限・同点Cohen's d・再登録削除・RawInput堅牢性・短ラン保持。"""
+        import re as _re
+        import threading
+        from fastapi.testclient import TestClient
+        from aim_analyzer.logger.raw_input import RawInputLogger
+        from aim_analyzer.logger.raw_io import load_raw_jsonl
+        from aim_analyzer.models import (
+            EventContext,
+            EventMeta,
+            EventOutcome,
+            InputMetrics,
+            RunRecord,
+            UnifiedAimEvent,
+        )
+        from aim_analyzer.analysis.segmentation import segment_raw_input
+        from aim_analyzer.web.app import APP_SESSION_TOKEN, app as fastapi_app
+
+        # 1) API防御: 空Host拒否・X-AIM-Token必須・容量上限413
+        client = TestClient(fastapi_app)
+        r_empty_host = client.get("/api/settings", headers={"host": ""})
+        self.assertEqual(r_empty_host.status_code, 403)
+        r_no_tok = client.post(
+            "/api/settings",
+            json={"smoothing_method": "savgol"},
+            headers={"host": "127.0.0.1:8000"},
+        )
+        self.assertEqual(r_no_tok.status_code, 403)
+        r_home = client.get("/", headers={"host": "127.0.0.1:8000"})
+        self.assertEqual(r_home.status_code, 200)
+        m_tok = _re.search(r'<meta name="aim-token" content="([^"]+)"', r_home.text)
+        self.assertIsNotNone(m_tok)
+        self.assertEqual(m_tok.group(1), APP_SESSION_TOKEN)
+
+        r_ok_post = client.post(
+            "/api/settings",
+            json={"smoothing_method": "savgol"},
+            headers={"host": "127.0.0.1:8000", "x-aim-token": APP_SESSION_TOKEN},
+        )
+        self.assertEqual(r_ok_post.status_code, 200)
+
+        r_too_many = client.post(
+            "/api/handcam/ingest",
+            json={"samples": [{"t": i, "x": 0.5, "y": 0.5} for i in range(501)]},
+            headers={"host": "127.0.0.1:8000", "x-aim-token": APP_SESSION_TOKEN},
+        )
+        self.assertEqual(r_too_many.status_code, 413)
+
+        r_big_ref = client.post(
+            "/api/handcam/save-ref",
+            json={"data_url": "A" * (2 * 1024 * 1024 + 100)},
+            headers={"host": "127.0.0.1:8000", "x-aim-token": APP_SESSION_TOKEN},
+        )
+        self.assertEqual(r_big_ref.status_code, 413)
+
+        # 2) 同点スコアの Cohen's d が ready=False になること + 正常時に ci_low/ci_high/q_value が付くこと
+        tied_evs = [
+            {
+                "event_id": f"t_{r}",
+                "run_id": f"r_{r}",
+                "scenario": "sc_tie",
+                "timestamp_ms": 1000 + r * 1000,
+                "run_score": 100.0,
+                "path_efficiency": 0.8 + r * 0.02,
+            }
+            for r in range(6)
+        ]
+        res_tie = compute_good_vs_bad_factors(tied_evs, mode="recent_50")
+        self.assertFalse(res_tie["ready"])
+
+        varied_evs = [
+            {
+                "event_id": f"v_{r}",
+                "run_id": f"rv_{r}",
+                "scenario": "sc_var",
+                "timestamp_ms": 1000 + r * 1000,
+                "run_score": 100.0 + r * 10.0,
+                "path_efficiency": 0.70 + r * 0.02,
+            }
+            for r in range(12)
+        ]
+        res_var = compute_good_vs_bad_factors(varied_evs, mode="residual")
+        self.assertTrue(res_var["ready"])
+        top = res_var["ranking"][0]
+        self.assertLessEqual(top["ci_low"], top["cohens_d"])
+        self.assertLessEqual(top["cohens_d"], top["ci_high"])
+        self.assertTrue(0.0 <= top["q_value"] <= 1.0)
+
+        # 3) upsert_run_with_events 再登録時に旧イベントが削除されること ＆ count_events
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = AimDatabase(Path(tmpdir) / "replace_test.db")
+            run = RunRecord(
+                run_id="run_rep", session_id="s_rep", source="aim_trainer",
+                scenario="sc1", started_at_ms=1000, duration_sec=30.0, score=100.0,
+            )
+            evs10 = [
+                UnifiedAimEvent(
+                    event_id=f"rep_{i}", source="aim_trainer",
+                    meta=EventMeta(session_id="s_rep", timestamp_ms=1000 + i, elapsed_min=0.0),
+                    input_metrics=InputMetrics(), context=EventContext(scenario="sc1"), outcome=EventOutcome(hit=True),
+                )
+                for i in range(10)
+            ]
+            db.upsert_run_with_events(run, evs10)
+            self.assertEqual(db.count_events(run_id="run_rep"), 10)
+            db.upsert_run_with_events(run, evs10[:4])
+            self.assertEqual(db.count_events(run_id="run_rep"), 4)
+
+        # 4) RawInputLogger: on_event例外でも落ちない・連番seq付与・並列flushでJSONL破損しない
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_p = Path(tmpdir) / "raw_conc.jsonl"
+            logger = RawInputLogger(
+                output_path=out_p,
+                flush_batch_size=10,
+                on_event=lambda _r: (_ for _ in ()).throw(RuntimeError("cb fail")),
+            )
+            def _worker(offset: int) -> None:
+                for i in range(25):
+                    logger._append_record({"t": 1000 + offset + i, "type": "move", "dx": 1, "dy": 0})
+            threads = [threading.Thread(target=_worker, args=(k * 100,)) for k in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            logger._flush_buffer()
+            loaded = load_raw_jsonl(out_p)
+            self.assertEqual(len(loaded), 100)
+            self.assertEqual(len({r["seq"] for r in loaded}), 100)
+
+        # 5) 単発クリック2回の短いタップランではクリック由来イベントが捨てられないこと
+        raw_short_tap = [{"t": 1000 + i * 10, "type": "move", "dx": 8, "dy": 0} for i in range(40)]
+        raw_short_tap.append({"t": 1150, "type": "click", "btn": "left", "state": "down"})
+        raw_short_tap.append({"t": 1170, "type": "click", "btn": "left", "state": "up"})
+        raw_short_tap.append({"t": 1350, "type": "click", "btn": "left", "state": "down"})
+        raw_short_tap.append({"t": 1370, "type": "click", "btn": "left", "state": "up"})
+        segs_short = segment_raw_input(raw_short_tap)
+        self.assertEqual(len(segs_short), 2)
+        self.assertTrue(all(not s.is_tracking for s in segs_short))
+
 
 if __name__ == "__main__":
     unittest.main()

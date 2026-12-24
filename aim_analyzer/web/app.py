@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import re
+import secrets
 import shutil
 import tempfile
 import time
@@ -15,7 +16,7 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -73,6 +74,32 @@ app = FastAPI(
 _ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_\-]")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._\-]")
+APP_SESSION_TOKEN = secrets.token_urlsafe(32)
+
+MAX_CSV_UPLOAD_BYTES = 20 * 1024 * 1024       # 20 MB
+MAX_RAW_UPLOAD_BYTES = 100 * 1024 * 1024      # 100 MB
+MAX_HANDCAM_SAMPLES_PER_REQ = 500
+MAX_HANDCAM_REF_URL_BYTES = 2 * 1024 * 1024   # 2 MB
+
+
+def _save_upload_with_limit(upload: UploadFile, dest: Path, max_bytes: int) -> int:
+    """アップロードファイルを上限サイズ以内で安全に書き出す。超過時は413を送出。"""
+    written = 0
+    with dest.open("wb") as f:
+        while True:
+            chunk = upload.file.read(65536)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > max_bytes:
+                f.close()
+                dest.unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"アップロードサイズが上限（{max_bytes // (1024 * 1024)}MB）を超えています",
+                )
+            f.write(chunk)
+    return written
 
 
 def _extract_hostname(host_or_url: str, is_url: bool = False) -> str:
@@ -105,9 +132,9 @@ def _ensure_within_dir(target: Path, base_dir: Path) -> Path:
 
 @app.middleware("http")
 async def _local_security_middleware(request: Request, call_next):
-    """ローカル専用サーバーの DNS Rebinding / CSRF 防御ミドルウェア。"""
-    host_header = request.headers.get("host", "")
-    if host_header and _extract_hostname(host_header) not in _ALLOWED_LOCAL_HOSTS:
+    """ローカル専用サーバーの DNS Rebinding / CSRF / 起動時トークン検証ミドルウェア。"""
+    host_header = request.headers.get("host", "").strip()
+    if not host_header or _extract_hostname(host_header) not in _ALLOWED_LOCAL_HOSTS:
         return JSONResponse(status_code=403, content={"detail": "Forbidden host"})
 
     if request.method in ("POST", "PUT", "DELETE", "PATCH"):
@@ -117,6 +144,9 @@ async def _local_security_middleware(request: Request, call_next):
             return JSONResponse(status_code=403, content={"detail": "Forbidden origin"})
         if not origin and referer and _extract_hostname(referer, is_url=True) not in _ALLOWED_LOCAL_HOSTS:
             return JSONResponse(status_code=403, content={"detail": "Forbidden referer"})
+        req_token = request.headers.get("x-aim-token", "")
+        if not req_token or not secrets.compare_digest(req_token, APP_SESSION_TOKEN):
+            return JSONResponse(status_code=403, content={"detail": "Invalid or missing X-AIM-Token"})
 
     return await call_next(request)
 
@@ -254,8 +284,18 @@ class HandCamRefImageRequest(BaseModel):
 # 画面配信
 # ------------------------------------------------------------------
 @app.get("/")
-def index() -> FileResponse:
-    return FileResponse(str(STATIC_DIR / "index.html"))
+def index() -> HTMLResponse:
+    """index.html へ起動時セッション・トークンを埋め込んで配信する。"""
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    meta_tag = f'<meta name="aim-token" content="{APP_SESSION_TOKEN}" />'
+    if "</head>" in html:
+        html = html.replace("</head>", f"  {meta_tag}\n</head>", 1)
+    else:
+        html = meta_tag + html
+    return HTMLResponse(
+        content=html,
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
 
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -297,18 +337,37 @@ def get_dashboard(
         except ValueError:
             dt_filter = None
 
+    event_limit = 5000
+    total_event_count = db.count_events(
+        scenario=sc_filter,
+        source=src_filter,
+        session_id=sess_filter,
+        start_ms=start_ms,
+        end_ms=end_ms,
+    )
     events = db.query_events(
         scenario=sc_filter,
         source=src_filter,
         session_id=sess_filter,
         start_ms=start_ms,
         end_ms=end_ms,
-        limit=5000,
+        limit=event_limit,
     )
-    if run_id and not any(e.get("run_id") == run_id for e in events):
-        extra_evs = db.query_events(run_id=run_id, limit=2000)
-        if extra_evs:
-            events = sorted(events + extra_evs, key=lambda e: int(e["timestamp_ms"]))
+    base_loaded_count = len(events)
+    # run_id 指定時は、5000件境界での部分取得を防ぐため条件付きで対象ランを全件置換取得
+    if run_id:
+        run_evs = db.query_events(
+            scenario=sc_filter,
+            source=src_filter,
+            session_id=sess_filter,
+            run_id=run_id,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            limit=50_000,
+        )
+        if run_evs:
+            events = [e for e in events if e.get("run_id") != run_id]
+            events = sorted(events + run_evs, key=lambda e: int(e["timestamp_ms"]))
 
     runs = db.list_runs(
         scenario=sc_filter,
@@ -484,6 +543,12 @@ def get_dashboard(
 
     return {
         "summary": summary,
+        "truncation": {
+            "limit": event_limit,
+            "loaded": base_loaded_count,
+            "total": total_event_count,
+            "is_truncated": total_event_count > base_loaded_count,
+        },
         "latest_comparison": latest_comp,
         "trend_series": trend_series,
         "session_fatigue_mini": session_fatigue_mini,
@@ -798,8 +863,7 @@ async def import_kovaaks(
             tmp_root / _safe_filename(csv_file.filename, "kovaaks_stats.csv"),
             tmp_root,
         )
-        with tmp_csv.open("wb") as f:
-            shutil.copyfileobj(csv_file.file, f)
+        _save_upload_with_limit(csv_file, tmp_csv, MAX_CSV_UPLOAD_BYTES)
 
         parsed_run = parse_kovaaks_csv(tmp_csv)
 
@@ -831,8 +895,7 @@ async def import_kovaaks(
         if raw_log_file is not None:
             safe_raw_name = _safe_filename(raw_log_file.filename, "raw.jsonl")
             saved_raw = _ensure_within_dir(RAW_LOG_DIR / f"{sid}_{safe_raw_name}", RAW_LOG_DIR)
-            with saved_raw.open("wb") as f:
-                shutil.copyfileobj(raw_log_file.file, f)
+            _save_upload_with_limit(raw_log_file, saved_raw, MAX_RAW_UPLOAD_BYTES)
             all_samples = load_raw_jsonl(saved_raw)
             matched = match_raw_log_to_run(all_samples, parsed_run)
             raw_samples = matched if matched else all_samples
@@ -931,6 +994,11 @@ def api_handcam_ingest(payload: HandCamIngestRequest) -> dict[str, Any]:
         if new_deg in (0, 90, 180, 270) and handcam._orientation_deg != new_deg:
             handcam._orientation_deg = new_deg
             handcam._save_config()
+    if len(payload.samples) > MAX_HANDCAM_SAMPLES_PER_REQ:
+        raise HTTPException(
+            status_code=413,
+            detail=f"1リクエストのサンプル上限（{MAX_HANDCAM_SAMPLES_PER_REQ}件）を超えています",
+        )
     if not payload.samples:
         return {"status": "ok", "saved": 0}
     HANDCAM_LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -947,6 +1015,9 @@ def api_handcam_ingest(payload: HandCamIngestRequest) -> dict[str, Any]:
 def api_handcam_save_ref(payload: HandCamRefImageRequest) -> dict[str, Any]:
     """ブラウザ側 MediaPipe キャリブレーション時の背景静止画とホーム座標を保存する。"""
     import base64
+
+    if len(payload.data_url.encode("utf-8")) > MAX_HANDCAM_REF_URL_BYTES:
+        raise HTTPException(status_code=413, detail="参照画像サイズが上限（2MB）を超えています")
 
     if "," in payload.data_url:
         b64_part = payload.data_url.split(",", 1)[1]

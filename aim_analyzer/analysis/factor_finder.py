@@ -275,11 +275,18 @@ def _filter_events_for_cohens_mode(
             ordered = sorted(rmap.items(), key=lambda kv: kv[1][0])
             scores = [kv[1][1] for kv in ordered]
             for idx, (rid, (_, val)) in enumerate(ordered):
-                w_start = max(0, idx - 4)
-                trend = float(np.mean(scores[w_start : idx + 1]))
+                # 現在ラン自身を含めない過去最大5ランの移動平均（先頭2ラン未満は過去不足として除外）
+                if idx < 2:
+                    continue
+                w_start = max(0, idx - 5)
+                trend = float(np.mean(scores[w_start:idx]))
                 denom = max(abs(trend), 1.0)
                 residual_by_run[rid] = (val - trend) / denom
-        return scored_events, residual_by_run
+        filtered = [
+            e for e in scored_events
+            if str(e.get("run_id") or e.get("event_id")) in residual_by_run
+        ]
+        return filtered, residual_by_run
 
     return scored_events, {}
 
@@ -346,12 +353,12 @@ def compute_good_vs_bad_factors(
             }
         run_records[rid]["events"].append(e)
 
-    if len(run_records) < 4:
+    if len(run_records) < 6:
         return {
             "ready": False,
             "mode": mode,
             "unit_level": "run",
-            "message": "比較にはスコア付きランが4ラン以上必要です。",
+            "message": "比較にはスコア付きランが6ラン以上必要です。",
             "good_count": 0,
             "bad_count": 0,
             "low_sample_warning": True,
@@ -362,16 +369,52 @@ def compute_good_vs_bad_factors(
     low_cut = percentile
     norm_score_map = _compute_run_normalized_scores(run_records, mode, residual_map)
     vals_arr = np.array(list(norm_score_map.values()), dtype=np.float64)
+    if float(np.ptp(vals_arr)) <= 1e-9:
+        return {
+            "ready": False,
+            "mode": mode,
+            "unit_level": "run",
+            "message": "ラン間のスコア差（分散）がないため好調群・不調群を比較できません。",
+            "good_count": 0,
+            "bad_count": 0,
+            "low_sample_warning": True,
+            "ranking": [],
+        }
+
     q_high = float(np.quantile(vals_arr, high_cut))
     q_low = float(np.quantile(vals_arr, low_cut))
+    if q_high <= q_low:
+        return {
+            "ready": False,
+            "mode": mode,
+            "unit_level": "run",
+            "message": "同点スコアが多いため好調群・不調群を明確に分離できません。",
+            "good_count": 0,
+            "bad_count": 0,
+            "low_sample_warning": True,
+            "ranking": [],
+        }
 
     good_run_ids = [rid for rid, v in norm_score_map.items() if v >= q_high]
     bad_run_ids = [rid for rid, v in norm_score_map.items() if v <= q_low]
-    if set(good_run_ids) & set(bad_run_ids):
-        ordered_rids = [rid for rid, _ in sorted(norm_score_map.items(), key=lambda kv: kv[1])]
-        k = max(2, int(round(len(ordered_rids) * percentile)))
-        bad_run_ids = ordered_rids[:k]
-        good_run_ids = ordered_rids[-k:]
+    if len(good_run_ids) < 3 or len(bad_run_ids) < 3:
+        # 6〜14ラン規模では上位30%〜下位30%（最小3ラン、ただし厳密に好調>不調の境界を満たす場合のみ）へ緩和
+        ordered_items = sorted(norm_score_map.items(), key=lambda kv: kv[1])
+        k = max(3, int(round(len(ordered_items) * percentile)))
+        if k * 2 <= len(ordered_items) and ordered_items[-k][1] > ordered_items[k - 1][1]:
+            bad_run_ids = [rid for rid, _ in ordered_items[:k]]
+            good_run_ids = [rid for rid, _ in ordered_items[-k:]]
+        else:
+            return {
+                "ready": False,
+                "mode": mode,
+                "unit_level": "run",
+                "message": "好調群・不調群それぞれ3ラン以上を重複なく確保できません。",
+                "good_count": len(good_run_ids),
+                "bad_count": len(bad_run_ids),
+                "low_sample_warning": True,
+                "ranking": [],
+            }
 
     good_event_count = sum(len(run_records[rid]["events"]) for rid in good_run_ids)
     bad_event_count = sum(len(run_records[rid]["events"]) for rid in bad_run_ids)
@@ -405,7 +448,7 @@ def compute_good_vs_bad_factors(
 
         g_vals = np.array(g_list, dtype=np.float64)
         b_vals = np.array(b_list, dtype=np.float64)
-        if len(g_vals) < 2 or len(b_vals) < 2:
+        if len(g_vals) < 3 or len(b_vals) < 3:
             continue
 
         mean_g = float(np.mean(g_vals))
@@ -418,6 +461,11 @@ def compute_good_vs_bad_factors(
             ((len(g_vals) - 1) * var_g + (len(b_vals) - 1) * var_b) / max(1, denom_df)
         )
         cohens_d = (mean_g - mean_b) / pooled_sd if pooled_sd > 1e-9 else 0.0
+        # Hedges & Olkin 近似による 95% 信頼区間
+        n1, n2 = len(g_vals), len(b_vals)
+        se_d = math.sqrt((n1 + n2) / (n1 * n2) + (cohens_d**2) / (2.0 * (n1 + n2)))
+        ci_low = cohens_d - 1.96 * se_d
+        ci_high = cohens_d + 1.96 * se_d
 
         _, p_val = stats.ttest_ind(g_vals, b_vals, equal_var=False)
         p_val_f = float(p_val) if not math.isnan(float(p_val)) else 1.0
@@ -432,24 +480,39 @@ def compute_good_vs_bad_factors(
         else:
             effect_label = "微小"
 
-        low_n = min(len(g_vals), len(b_vals)) < 5
+        low_n = min(n1, n2) < 5
         ranking.append(
             {
                 "key": key,
                 "label": m["label"],
                 "unit": used_unit,
                 "cohens_d": round(cohens_d, 3),
+                "ci_low": round(ci_low, 3),
+                "ci_high": round(ci_high, 3),
                 "abs_d": round(abs_d, 3),
                 "effect_size": effect_label,
                 "p_value": round(p_val_f, 4),
+                "q_value": round(p_val_f, 4),
                 "good_mean": round(mean_g, 2),
                 "bad_mean": round(mean_b, 2),
-                "good_n": int(len(g_vals)),
-                "bad_n": int(len(b_vals)),
+                "good_n": int(n1),
+                "bad_n": int(n2),
                 "low_sample": low_n,
                 "diff": round(mean_g - mean_b, 2),
             }
         )
+
+    # Benjamini-Hochberg 法による多重比較補正 (FDR q_value)
+    if ranking:
+        m_cnt = len(ranking)
+        p_order = sorted(range(m_cnt), key=lambda idx: ranking[idx]["p_value"])
+        prev_q = 1.0
+        for rank_rev in range(m_cnt - 1, -1, -1):
+            orig_i = p_order[rank_rev]
+            raw_q = ranking[orig_i]["p_value"] * m_cnt / (rank_rev + 1)
+            adj_q = min(prev_q, min(1.0, raw_q))
+            ranking[orig_i]["q_value"] = round(adj_q, 4)
+            prev_q = adj_q
 
     ranking.sort(key=lambda r: r["abs_d"], reverse=True)
     overall_low = min(len(good_run_ids), len(bad_run_ids)) < 5

@@ -165,21 +165,22 @@ def scan_kovaaks_stats_folder(
             summary.skipped_existing += 1
             continue
 
-        # 同時刻のRaw Inputログがあるか自動突合
-        matched_sid, raw_samples = _find_matching_raw_samples(
-            parsed, raw_dir, sessions_cache
-        )
-        session_id = matched_sid or _session_id_for_day(parsed.started_at_ms)
+        # Raw突合〜セッション構築〜イベント生成〜DB登録を単一try＆単一トランザクションで原子的に実行
+        try:
+            matched_sid, raw_samples = _find_matching_raw_samples(
+                parsed, raw_dir, sessions_cache
+            )
+            session_id = matched_sid or _session_id_for_day(parsed.started_at_ms)
 
-        sess_existing = db.get_session(session_id)
-        if sess_existing:
-            sess_start_ms = min(int(sess_existing["started_at_ms"]), parsed.started_at_ms)
-            tags = ConditionTags.from_dict(sess_existing["tags"])
-        else:
-            sess_start_ms = parsed.started_at_ms
-            tags = ConditionTags()
-            db.upsert_session(
-                SessionRecord(
+            sess_existing = db.get_session(session_id)
+            new_session_rec: Optional[SessionRecord] = None
+            if sess_existing:
+                sess_start_ms = min(int(sess_existing["started_at_ms"]), parsed.started_at_ms)
+                tags = ConditionTags.from_dict(sess_existing["tags"])
+            else:
+                sess_start_ms = parsed.started_at_ms
+                tags = ConditionTags()
+                new_session_rec = SessionRecord(
                     session_id=session_id,
                     source="aim_trainer",
                     app_name="kovaaks",
@@ -187,12 +188,8 @@ def scan_kovaaks_stats_folder(
                     ended_at_ms=int(parsed.started_at_ms + parsed.duration_sec * 1000),
                     tags=tags,
                 )
-            )
-            sessions_cache = db.list_sessions(limit=200)
 
-        # イベント生成・手元カメラ突合を完了してから、ラン＋イベントを1トランザクションで原子的に登録
-        events = []
-        try:
+            events = []
             if raw_samples:
                 events = build_unified_events(
                     raw_samples=raw_samples,
@@ -222,7 +219,13 @@ def scan_kovaaks_stats_folder(
                     attach_handcam_to_events(
                         events, hc_samples, raw_samples=raw_samples
                     )
-            inserted = db.upsert_run_with_events(parsed.to_run_record(session_id), events)
+            inserted = db.upsert_run_with_events(
+                parsed.to_run_record(session_id),
+                events,
+                session=new_session_rec,
+            )
+            if new_session_rec is not None:
+                sessions_cache = db.list_sessions(limit=200)
         except Exception as exc:
             summary.errors.append(f"{csv_path.name}: {exc}")
             continue
@@ -265,6 +268,7 @@ class KovaaksFolderWatcher:
         self._lock = threading.Lock()
         self._scan_lock = threading.Lock()
         self._last_summary: Optional[ScanSummary] = None
+        self._last_dir_sig: Optional[tuple[str, float, int]] = None
 
     @property
     def is_watching(self) -> bool:
@@ -301,11 +305,27 @@ class KovaaksFolderWatcher:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
 
+    def _dir_signature(self, target: str) -> Optional[tuple[str, float, int]]:
+        p = Path(target)
+        if not p.is_dir():
+            return None
+        try:
+            st = p.stat()
+            cnt = sum(1 for _ in p.glob("*Stats.csv"))
+            return (str(p.resolve()), st.st_mtime, cnt)
+        except OSError:
+            return None
+
     def _loop(self) -> None:
         while self._watching:
             if self.stats_dir:
                 try:
-                    self.scan_now(min_file_age_sec=1.5)
+                    sig = self._dir_signature(self.stats_dir)
+                    if sig is not None and sig != self._last_dir_sig:
+                        summary = self.scan_now(min_file_age_sec=1.5)
+                        # 新規待機中ファイルが無い場合のみ署名を確定（1.5秒待機中のCSVを取りこぼさない）
+                        if summary.imported_runs > 0 or summary.skipped_existing >= summary.total_csv_found:
+                            self._last_dir_sig = sig
                 except Exception as exc:
                     print(f"[KovaaksFolderWatcher] スキャンエラー: {exc}", flush=True)
             # 停止レスポンスを良くするため 0.5 秒刻みで待機

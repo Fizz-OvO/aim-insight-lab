@@ -46,6 +46,15 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true", help="起動時にブラウザを自動で開かない")
     args = parser.parse_args()
 
+    # ローカル専用ツールの安全境界として loopback 以外のバインドを禁止
+    allowed_hosts = {"127.0.0.1", "localhost", "::1"}
+    if args.host.strip().lower() not in allowed_hosts:
+        print(
+            f"[ERROR] セキュリティ上の理由により、バインドホストは {sorted(allowed_hosts)} のみ許可されています: {args.host}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     url = f"http://{args.host}:{args.port}"
 
     # すでに起動中ならそのままブラウザだけ開く

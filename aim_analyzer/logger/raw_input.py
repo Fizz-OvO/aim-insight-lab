@@ -146,6 +146,10 @@ class RawInputLogger:
         self._thread: Optional[threading.Thread] = None
         self._flush_thread: Optional[threading.Thread] = None
         self._win_thread_id: Optional[int] = None
+        self._file_lock = threading.Lock()
+        self._ready_event = threading.Event()
+        self._last_error: Optional[str] = None
+        self._seq = 0
         self._event_count = 0
         self._start_epoch_ms: int = 0
         self._start_perf_ns: int = 0
@@ -153,6 +157,10 @@ class RawInputLogger:
     @property
     def is_running(self) -> bool:
         return self._running
+
+    @property
+    def last_error(self) -> Optional[str]:
+        return self._last_error
 
     @property
     def event_count(self) -> int:
@@ -164,13 +172,17 @@ class RawInputLogger:
         return self._start_epoch_ms + elapsed_ms
 
     def _append_record(self, record: dict[str, Any]) -> None:
-        line = json.dumps(record, separators=(",", ":"))
         with self._buffer_lock:
-            self._buffer.append(line)
+            self._seq += 1
+            rec_with_seq = {**record, "seq": self._seq}
+            self._buffer.append(json.dumps(rec_with_seq, separators=(",", ":")))
             self._event_count += 1
             should_flush = len(self._buffer) >= self.flush_batch_size
         if self.on_event:
-            self.on_event(record)
+            try:
+                self.on_event(rec_with_seq)
+            except Exception:
+                pass
         if should_flush:
             self._flush_buffer()
 
@@ -180,9 +192,10 @@ class RawInputLogger:
                 return
             lines = self._buffer
             self._buffer = []
-        self.output_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.output_path.open("a", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+        with self._file_lock:
+            self.output_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.output_path.open("a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
 
     def _flush_loop(self) -> None:
         while self._running:
@@ -199,17 +212,23 @@ class RawInputLogger:
 
         self._start_epoch_ms = int(time.time() * 1000)
         self._start_perf_ns = time.perf_counter_ns()
+        self._last_error = None
+        self._ready_event.clear()
         self._running = True
-
-        self._flush_thread = threading.Thread(
-            target=self._flush_loop, name="RawInputFlush", daemon=True
-        )
-        self._flush_thread.start()
 
         self._thread = threading.Thread(
             target=self._run_message_loop, name="RawInputLoop", daemon=True
         )
         self._thread.start()
+
+        if not self._ready_event.wait(timeout=3.0) or self._last_error is not None:
+            self._running = False
+            raise RuntimeError(self._last_error or "RawInputLogger の初期化がタイムアウトしました。")
+
+        self._flush_thread = threading.Thread(
+            target=self._flush_loop, name="RawInputFlush", daemon=True
+        )
+        self._flush_thread.start()
 
     def stop(self) -> Path:
         """メッセージループを停止し、残バッファを書き出して出力ファイルパスを返す。"""
@@ -287,6 +306,9 @@ class RawInputLogger:
 
         atom = user32.RegisterClassExW(ctypes.byref(wc))
         if not atom:
+            self._last_error = "RegisterClassExW に失敗しました。"
+            self._running = False
+            self._ready_event.set()
             return
 
         # フルスクリーン/ボーダレスゲーム中も確実に WM_INPUT を受け取るため非表示トップレベルウィンドウを使用
@@ -297,6 +319,9 @@ class RawInputLogger:
         )
         if not hwnd:
             user32.UnregisterClassW(class_name, hinstance)
+            self._last_error = "CreateWindowExW に失敗しました。"
+            self._running = False
+            self._ready_event.set()
             return
 
         # マウス (UsagePage=1, Usage=2) & キーボード (UsagePage=1, Usage=6) を登録
@@ -304,9 +329,18 @@ class RawInputLogger:
             RAWINPUTDEVICE(0x01, 0x02, RIDEV_INPUTSINK, hwnd),
             RAWINPUTDEVICE(0x01, 0x06, RIDEV_INPUTSINK, hwnd),
         )
-        user32.RegisterRawInputDevices(
+        ok_reg = user32.RegisterRawInputDevices(
             devices, 2, ctypes.sizeof(RAWINPUTDEVICE)
         )
+        if not ok_reg:
+            user32.DestroyWindow(hwnd)
+            user32.UnregisterClassW(class_name, hinstance)
+            self._last_error = "RegisterRawInputDevices に失敗しました。"
+            self._running = False
+            self._ready_event.set()
+            return
+
+        self._ready_event.set()
 
         msg = wt.MSG()
         while self._running:
