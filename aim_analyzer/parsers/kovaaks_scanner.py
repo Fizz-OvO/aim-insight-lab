@@ -34,6 +34,8 @@ class ScanSummary:
     skipped_existing: int = 0
     skipped_failed: int = 0
     deferred_recent: int = 0
+    # 一時エラーで後ほど自動再試行すべき件数（パースI/O・DB登録・パーセンタイル再計算）
+    retry_pending: int = 0
     matched_raw_runs: int = 0
     inserted_events: int = 0
     errors: list[str] = field(default_factory=list)
@@ -47,6 +49,7 @@ class ScanSummary:
             "skipped_existing": self.skipped_existing,
             "skipped_failed": self.skipped_failed,
             "deferred_recent": self.deferred_recent,
+            "retry_pending": self.retry_pending,
             "matched_raw_runs": self.matched_raw_runs,
             "inserted_events": self.inserted_events,
             "error_count": len(self.errors),
@@ -115,6 +118,7 @@ def scan_kovaaks_stats_folder(
     min_file_age_sec: float = 0.0,
     failed_file_sigs: Optional[dict[str, tuple[int, int]]] = None,
     transient_backoff: Optional[dict[str, float]] = None,
+    pending_percentiles: Optional[dict[str, float]] = None,
 ) -> ScanSummary:
     """
     指定された KovaaK's Stats フォルダ内の `*Stats.csv` をスキャンし、
@@ -131,7 +135,13 @@ def scan_kovaaks_stats_folder(
         return summary
 
     # 既存の csv_path / run_id のみを軽量取得して重複取り込みを回避
-    existing_run_ids, existing_paths = db.list_imported_run_keys()
+    # DB一時障害でスキャン全体が例外伝播して要約が失われないよう、エラーとして記録して返す
+    try:
+        existing_run_ids, existing_paths = db.list_imported_run_keys()
+    except Exception as exc:
+        summary.errors.append(f"DB読み込み失敗: {exc}")
+        summary.retry_pending += 1
+        return summary
 
     all_csv = sorted(
         folder.glob("*Stats.csv"),
@@ -170,7 +180,12 @@ def scan_kovaaks_stats_folder(
         if len(pending_csv) >= max_files:
             break
 
-    sessions_cache = db.list_sessions(limit=200)
+    try:
+        sessions_cache = db.list_sessions(limit=200)
+    except Exception as exc:
+        summary.errors.append(f"DB読み込み失敗: {exc}")
+        summary.retry_pending += 1
+        return summary
     touched_scenarios: set[str] = set()
 
     for csv_path in reversed(pending_csv):
@@ -182,6 +197,17 @@ def scan_kovaaks_stats_folder(
             file_sig = None
         try:
             parsed = parse_kovaaks_csv(csv_path)
+        except (FileNotFoundError, IsADirectoryError):
+            # スキャン中に消えたファイル・CSV名のディレクトリは再試行対象にしない
+            continue
+        except OSError as exc:
+            # ファイルロック・書き込み途中・権限等の一時的なI/O失敗は恒常隔離せず
+            # 60秒クールダウン後に自動再試行する（内容自体の壊れは下の隔離へ）
+            summary.errors.append(f"{csv_path.name}: {exc}")
+            summary.retry_pending += 1
+            if transient_backoff is not None:
+                transient_backoff[resolved_key] = time.time() + 60.0
+            continue
         except Exception as exc:
             summary.errors.append(f"{csv_path.name}: {exc}")
             if failed_file_sigs is not None and file_sig is not None:
@@ -257,6 +283,7 @@ def scan_kovaaks_stats_folder(
                 sessions_cache = db.list_sessions(limit=200)
         except Exception as exc:
             summary.errors.append(f"{csv_path.name}: {exc}")
+            summary.retry_pending += 1
             # Raw突合・DB登録等の一時エラーは恒常隔離せず60秒クールダウン後に自動再試行
             if transient_backoff is not None:
                 transient_backoff[resolved_key] = time.time() + 60.0
@@ -274,9 +301,31 @@ def scan_kovaaks_stats_folder(
             summary.matched_raw_runs += 1
             summary.inserted_events += inserted
 
-    # 更新があったシナリオのスコアパーセンタイルを一括再計算
-    for sc in touched_scenarios:
-        db.recompute_percentiles(sc)
+    # 更新があったシナリオ＋前回再計算に失敗したシナリオのスコアパーセンタイルを一括再計算。
+    # 失敗しても要約を失わず、pending_percentiles に残して次回スキャンで再試行する
+    # （取り込み済みランは skipped_existing になるため、保持しないと二度と再計算されない）。
+    now_sec = time.time()
+    due_scenarios = set(touched_scenarios)
+    if pending_percentiles is not None:
+        due_scenarios.update(
+            sc for sc, retry_after in pending_percentiles.items() if now_sec >= retry_after
+        )
+    for sc in sorted(due_scenarios):
+        try:
+            db.recompute_percentiles(sc)
+        except Exception as exc:
+            summary.errors.append(f"パーセンタイル再計算失敗 ({sc}): {exc}")
+            if pending_percentiles is not None:
+                pending_percentiles[sc] = time.time() + 60.0
+            else:
+                summary.retry_pending += 1
+        else:
+            if pending_percentiles is not None:
+                pending_percentiles.pop(sc, None)
+    if pending_percentiles:
+        # backoff未到来で今回処理しなかった分も再試行待ちとして数える。
+        # 数えないとウォッチャーが署名を確定し、自動再計算が二度と走らなくなる
+        summary.retry_pending += len(pending_percentiles)
 
     return summary
 
@@ -307,6 +356,8 @@ class KovaaksFolderWatcher:
         self._last_dir_sig: Optional[tuple[Any, ...]] = None
         self._failed_file_sigs: dict[str, tuple[int, int]] = {}
         self._transient_backoff: dict[str, float] = {}
+        # パーセンタイル再計算に失敗したシナリオ -> 再試行可能時刻
+        self._pending_percentiles: dict[str, float] = {}
 
     @property
     def is_watching(self) -> bool:
@@ -324,6 +375,9 @@ class KovaaksFolderWatcher:
             if retry_failed:
                 self._failed_file_sigs.clear()
                 self._transient_backoff.clear()
+                # 手動スキャンではパーセンタイル再計算のクールダウンも解除して即時再試行
+                for sc in self._pending_percentiles:
+                    self._pending_percentiles[sc] = 0.0
                 self._last_dir_sig = None
             summary = scan_kovaaks_stats_folder(
                 target,
@@ -331,6 +385,7 @@ class KovaaksFolderWatcher:
                 min_file_age_sec=min_file_age_sec,
                 failed_file_sigs=self._failed_file_sigs,
                 transient_backoff=self._transient_backoff,
+                pending_percentiles=self._pending_percentiles,
             )
             self._last_summary = summary
             if self.on_scan:
@@ -386,8 +441,10 @@ class KovaaksFolderWatcher:
                     sig = self._dir_signature(self.stats_dir)
                     if sig is not None and sig != self._last_dir_sig:
                         summary = self.scan_now(min_file_age_sec=1.5, retry_failed=False)
-                        # 待機中CSVや一時エラー待機が無ければ署名を確定（恒常パースエラーは隔離済み）
-                        if summary.deferred_recent == 0:
+                        # 待機中CSVや一時エラー再試行待ちが無ければ署名を確定（恒常パースエラーは隔離済み）。
+                        # retry_pending がある間は署名を確定せず、次ポーリングで再スキャンして
+                        # backoff 経過後に自動再試行する。
+                        if summary.deferred_recent == 0 and summary.retry_pending == 0:
                             self._last_dir_sig = sig
                 except Exception as exc:
                     print(f"[KovaaksFolderWatcher] スキャンエラー: {exc}", flush=True)

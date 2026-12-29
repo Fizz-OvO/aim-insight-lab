@@ -1121,6 +1121,116 @@ class TestAimAnalyzer(unittest.TestCase):
         self.assertIn("上位40%", gvb_asym["top_summary"])
         self.assertIn("下位30%", gvb_asym["top_summary"])
 
+    def test_phase_r5_scanner_retry_regressions(self) -> None:
+        """Phase R5 回帰テスト: パーセンタイル再計算失敗の保持・パース一時失敗の自動再試行・DB冒頭失敗。"""
+        from unittest.mock import patch
+        from aim_analyzer.parsers.kovaaks_scanner import KovaaksFolderWatcher
+
+        csv_text = (
+            "Kill #,Timestamp,Bot,Weapon,TTK,Shots,Hits,Accuracy\n"
+            "1,00:00:01.000,bot,gun,0.4,1,1,1.0\n\n"
+            "Kills:,1\nFight Time:,30.0\nScore:,150.0\nScenario:,r5scen\n"
+        )
+
+        # 1) recompute_percentiles が1回失敗しても要約が返り、次回スキャンで再計算が再試行されること
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sdir = tmp / "stats"
+            sdir.mkdir()
+            (sdir / "r5scen - Challenge - 2026.12.24-21.00.00 Stats.csv").write_text(
+                csv_text, encoding="utf-8"
+            )
+            db = AimDatabase(tmp / "r5.db")
+            watcher = KovaaksFolderWatcher(db=db, stats_dir=str(sdir))
+            real_recompute = db.recompute_percentiles
+            calls = {"n": 0}
+
+            def flaky_recompute(scenario=None):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("db busy")
+                return real_recompute(scenario)
+
+            with patch.object(db, "recompute_percentiles", side_effect=flaky_recompute):
+                s1 = watcher.scan_now(retry_failed=False)
+                self.assertEqual(s1.imported_runs, 1)
+                self.assertEqual(s1.retry_pending, 1)
+                self.assertTrue(any("パーセンタイル" in e for e in s1.errors))
+                self.assertIsNotNone(watcher._last_summary)
+                # 取り込み済みでも pending が残っているので手動スキャンで再計算が走る
+                s2 = watcher.scan_now()
+                self.assertEqual(calls["n"], 2)
+                self.assertEqual(s2.retry_pending, 0)
+                self.assertEqual(len(s2.errors), 0)
+            self.assertEqual(watcher._pending_percentiles, {})
+
+        # 2) パース段階の PermissionError（ファイルロック等）は隔離されず自動再試行されること
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sdir = tmp / "stats"
+            sdir.mkdir()
+            (sdir / "r5scen - Challenge - 2026.12.24-21.00.00 Stats.csv").write_text(
+                csv_text, encoding="utf-8"
+            )
+            db = AimDatabase(tmp / "r5b.db")
+            watcher = KovaaksFolderWatcher(db=db, stats_dir=str(sdir))
+            with patch(
+                "aim_analyzer.parsers.kovaaks_scanner.parse_kovaaks_csv",
+                side_effect=PermissionError("file locked"),
+            ):
+                s1 = watcher.scan_now(retry_failed=False)
+                self.assertEqual(len(s1.errors), 1)
+                self.assertEqual(s1.retry_pending, 1)
+                self.assertEqual(len(watcher._failed_file_sigs), 0)
+                # backoff 中は deferred として数えられ、隔離スキップにはならない
+                s2 = watcher.scan_now(retry_failed=False)
+                self.assertEqual(s2.deferred_recent, 1)
+                self.assertEqual(s2.skipped_failed, 0)
+            # backoff 経過後は自動スキャン（retry_failed=False）でも取り込める
+            for key in watcher._transient_backoff:
+                watcher._transient_backoff[key] = 0.0
+            s3 = watcher.scan_now(retry_failed=False)
+            self.assertEqual(s3.imported_runs, 1)
+            self.assertEqual(len(s3.errors), 0)
+
+        # 3) スキャン冒頭のDB失敗が例外伝播せず要約のエラーとして返ること
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sdir = tmp / "stats"
+            sdir.mkdir()
+            db = AimDatabase(tmp / "r5c.db")
+            watcher = KovaaksFolderWatcher(db=db, stats_dir=str(sdir))
+            with patch.object(
+                db, "list_imported_run_keys", side_effect=RuntimeError("db locked")
+            ):
+                s1 = watcher.scan_now(retry_failed=False)
+                self.assertEqual(s1.retry_pending, 1)
+                self.assertTrue(any("DB読み込み失敗" in e for e in s1.errors))
+                self.assertIsNotNone(watcher._last_summary)
+
+        # 3b) backoff未到来の中間スキャンでも retry_pending が残ること
+        # （数えないとウォッチャーが署名確定し自動再計算が止まる：第二レビュー指摘）
+        with tempfile.TemporaryDirectory() as td:
+            stats = Path(td)
+            (stats / "r5scen - Challenge - 2026.12.24-21.00.00 Stats.csv").write_text(csv_text, encoding="utf-8")
+            db = AimDatabase(Path(td) / "aim.db")
+            pending = {}
+            orig = db.recompute_percentiles
+            db.recompute_percentiles = lambda sc: (_ for _ in ()).throw(RuntimeError("boom"))
+            scan_kovaaks_stats_folder(stats, db, pending_percentiles=pending)
+            db.recompute_percentiles = orig
+            s_mid = scan_kovaaks_stats_folder(stats, db, pending_percentiles=pending)
+            self.assertEqual(s_mid.retry_pending, 1)
+            self.assertEqual(len(pending), 1)
+
+        # 4) UI が skipped_failed / retry_pending を表示すること（静的確認）
+        app_js = (
+            Path(__file__).resolve().parent.parent
+            / "aim_analyzer" / "web" / "static" / "app.js"
+        ).read_text(encoding="utf-8")
+        self.assertIn("ls.skipped_failed", app_js)
+        self.assertIn("ls.retry_pending", app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

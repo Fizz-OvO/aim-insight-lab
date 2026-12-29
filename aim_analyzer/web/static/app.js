@@ -352,8 +352,13 @@ function updateScannerUI(st) {
   }
   if (st.last_scan) {
     const ls = st.last_scan;
-    $("scannerSummary").textContent =
+    let text =
       `CSV ${ls.total_csv_found}件 / 新規 +${ls.imported_runs}ラン / Raw突合 +${ls.inserted_events}件`;
+    if (ls.skipped_failed > 0) text += ` / 読込失敗 ${ls.skipped_failed}件（隔離中）`;
+    if (ls.retry_pending > 0) text += ` / 再試行待ち ${ls.retry_pending}件`;
+    if (ls.deferred_recent > 0) text += ` / 待機中 ${ls.deferred_recent}件`;
+    if (ls.error_count > 0) text += ` / エラー ${ls.error_count}件`;
+    $("scannerSummary").textContent = text;
   }
 }
 
@@ -2072,7 +2077,21 @@ window.addEventListener("DOMContentLoaded", () => {
     btn.disabled = true; btn.textContent = "スキャン中...";
     try {
       const res = await fetch("/api/scanner/scan", { method: "POST" });
-      if (res.ok) { await loadDashboard(); showLiveToast("Stats フォルダをスキャンしました"); }
+      if (res.ok) {
+        const data = await res.json();
+        if (data.scanner_status) updateScannerUI(data.scanner_status);
+        await loadDashboard();
+        const scan = data.scan || {};
+        if (scan.error_count > 0) {
+          showLiveToast(`スキャン完了（エラー ${scan.error_count}件）`);
+        } else {
+          showLiveToast("Stats フォルダをスキャンしました");
+        }
+      } else {
+        showLiveToast("スキャンに失敗しました");
+      }
+    } catch (e) {
+      showLiveToast("スキャンに失敗しました（サーバーに接続できません）");
     } finally {
       btn.disabled = false; btn.textContent = "今すぐスキャン";
     }
