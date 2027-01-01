@@ -1718,5 +1718,128 @@ class TestAimAnalyzer(unittest.TestCase):
         self.assertIsNone(m3["stop_rate_pct"])
 
 
+    def test_sensitivity_candidates(self) -> None:
+        from aim_analyzer.analysis.sensitivity_candidates import (
+            compute_sensitivity_candidates,
+        )
+
+        base_ms = 1767225600000  # 2026-01-01 JST付近
+        day_ms = 86400000
+
+        def run(i, cm360, score, day, scenario="ScenA"):
+            return {
+                "run_id": f"r{i}",
+                "scenario": scenario,
+                "score": score,
+                "started_at_ms": base_ms + day * day_ms,
+                "extra": {"summary": {"Horiz Sens": str(cm360), "Sens Scale": "cm/360", "DPI": "800"}},
+            }
+
+        # データなし・感度不明は候補を出さず必要量を明示
+        empty = compute_sensitivity_candidates([])
+        self.assertEqual(empty["status"], "insufficient")
+        self.assertEqual(empty["candidates"], [])
+        unknown = compute_sensitivity_candidates(
+            [{"run_id": "x", "scenario": "S", "score": 100, "started_at_ms": base_ms,
+              "extra": {"summary": {"Horiz Sens": "1.0", "Sens Scale": "UnknownGame"}}}]
+        )
+        self.assertEqual(unknown["unknown_sensitivity_runs"], 1)
+        self.assertEqual(unknown["candidates"], [])
+
+        # 現在感度データ不足（5ラン・1日）は断定しない
+        few = compute_sensitivity_candidates([run(i, 40.0, 1000, 0) for i in range(5)])
+        self.assertEqual(few["status"], "insufficient")
+        self.assertEqual(few["candidates"], [])
+        self.assertIn("10ラン以上", few["explanation"])
+
+        # 十分な現在感度＋オーバーシュート偏り → 下げる方向（cm増）を優先
+        runs = []
+        i = 0
+        for day in range(5):
+            for scenario, score in (("ScenA", 1000), ("ScenB", 2000)):
+                for _ in range(3):
+                    runs.append(run(i, 40.0, score, day, scenario))
+                    i += 1
+        events = [
+            {"run_id": r["run_id"], "overshoot_ratio": 0.30, "undershoot_ratio": 0.05}
+            for r in runs for _ in range(2)
+        ]
+        ready = compute_sensitivity_candidates(runs, events)
+        self.assertEqual(ready["status"], "ready")
+        self.assertEqual(ready["current"]["cm360"], 40.0)
+        self.assertEqual(ready["candidates"][0]["cm360"], 42.0)
+        self.assertEqual(ready["candidates"][0]["priority"], "primary")
+        self.assertEqual(ready["candidates"][1]["cm360"], 44.0)
+        ab = ready["candidates"][0]["ab_condition"]
+        self.assertEqual(ab["condition_a_cm360"], 40.0)
+        self.assertEqual(ab["condition_b_cm360"], 42.0)
+        self.assertGreaterEqual(ab["min_runs_per_condition"], 20)
+        self.assertEqual(ready["ab_test"]["candidate_cm360"], [42.0, 44.0])
+
+        # 信号なし・履歴なし → 両方向±5%の探索候補で、変える必要があるとは言わない
+        flat_events = [
+            {"run_id": r["run_id"], "overshoot_ratio": 0.05, "undershoot_ratio": 0.05}
+            for r in runs for _ in range(2)
+        ]
+        exploratory = compute_sensitivity_candidates(runs, flat_events)
+        self.assertEqual(exploratory["status"], "exploratory")
+        self.assertEqual(
+            sorted(c["cm360"] for c in exploratory["candidates"]), [38.0, 42.0]
+        )
+        self.assertTrue(all(c["priority"] == "exploratory" for c in exploratory["candidates"]))
+
+        # 履歴: 過去の低感度（44cm）がシナリオ調整済みで明確に上 → 下げる方向
+        hist_runs = list(runs)
+        j = 1000
+        for day in range(-10, -5):
+            for scenario, score in (("ScenA", 1100), ("ScenB", 2200)):
+                for _ in range(3):
+                    hist_runs.append(run(j, 44.0, score, day, scenario))
+                    j += 1
+        hist = compute_sensitivity_candidates(hist_runs, flat_events)
+        self.assertEqual(hist["status"], "ready")
+        self.assertEqual(hist["candidates"][0]["direction"], "lower_sensitivity")
+        self.assertEqual(len(hist["history"]), 1)
+        self.assertGreater(hist["history"][0]["adjusted_diff_pct"], 2.0)
+
+        # VALORANT表記はcm/360換算され、候補にもVALORANT感度が付く
+        val_runs = []
+        for day in range(4):
+            for k in range(4):
+                val_runs.append({
+                    "run_id": f"v{day}-{k}", "scenario": "ScenA", "score": 1000,
+                    "started_at_ms": base_ms + day * day_ms,
+                    "extra": {"summary": {"Horiz Sens": "0.25", "Sens Scale": "Valorant", "DPI": "800"}},
+                })
+        val = compute_sensitivity_candidates(val_runs, [])
+        self.assertAlmostEqual(val["current"]["cm360"], 65.31, places=1)
+        self.assertEqual(val["current"]["valorant_sens"], 0.25)
+        for c in val["candidates"]:
+            self.assertIsNotNone(c["valorant_sens"])
+
+        # クラスタ連鎖防止: 1.4%刻みで徐々に変えても全融合しない
+        chain = [run(2000 + k, 30.0 * (1.014 ** k), 1000, k % 5) for k in range(20)]
+        chained = compute_sensitivity_candidates(chain, [])
+        self.assertGreaterEqual(len(chained["history"]) + 1, 5)
+
+        # 感度変更直後: 直近20ランの最頻値が現在感度になる
+        switched = [run(3000 + k, 30.0, 1000, k % 7) for k in range(60)]
+        switched += [run(3100 + k, 35.0, 1000, 10 + (k % 5)) for k in range(25)]
+        # 時刻順を保証するため started_at_ms を単調化
+        for idx, r in enumerate(switched):
+            r["started_at_ms"] = base_ms + (idx // 10) * day_ms + idx
+        sw = compute_sensitivity_candidates(switched, [])
+        self.assertEqual(sw["current"]["cm360"], 35.0)
+
+        # bool・非dict・空シナリオは弾く
+        bad = compute_sensitivity_candidates(
+            [None, {"run_id": "b", "scenario": "", "score": True,
+                    "started_at_ms": base_ms, "extra": {"summary": []}}],
+            None,
+        )
+        self.assertEqual(bad["status"], "insufficient")
+        self.assertEqual(bad["candidates"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

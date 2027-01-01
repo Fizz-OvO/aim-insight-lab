@@ -170,6 +170,7 @@ async function loadDashboard() {
   renderProgress(data.progress);
   renderBenchmarks(data.benchmarks);
   renderPadUsage(data.pad_usage);
+  renderSensitivityCandidates(data.sensitivity_candidates);
   renderVrf(data.vrf);
   renderSummary(data.summary, data.latest_comparison?.aim_category || "clicking");
   renderGoodVsBad(data.good_vs_bad);
@@ -850,6 +851,69 @@ function renderBenchmarks(benchmarks) {
     });
     wrap.appendChild(table);
   });
+}
+
+function renderSensitivityCandidates(sc) {
+  const insight = $("sensCandInsight");
+  const wrap = $("sensCandTableWrap");
+  if (!insight || !wrap) return;
+  sc = sc || {};
+  wrap.innerHTML = "";
+  const cur = sc.current;
+  const curText = cur
+    ? `現在 ${cur.cm360} cm/360${cur.valorant_sens != null ? `（VALORANT ${cur.valorant_sens}）` : ""} / ${cur.day_count}日・${cur.run_count}ラン。`
+    : "";
+  insight.textContent = curText + (sc.explanation || "") + (sc.note ? ` ${sc.note}` : "");
+  const candidates = sc.candidates || [];
+  if (candidates.length) {
+    const table = document.createElement("table");
+    const thead = document.createElement("thead");
+    const tbody = document.createElement("tbody");
+    const head = document.createElement("tr");
+    ["候補", "現在比", "優先度", "根拠", "期待される変化", "判定方法（A/B条件）"].forEach((h) => {
+      const th = document.createElement("th");
+      th.textContent = h;
+      head.appendChild(th);
+    });
+    thead.appendChild(head);
+    table.appendChild(thead);
+    table.appendChild(tbody);
+    candidates.forEach((c) => {
+      const tr = document.createElement("tr");
+      const ab = c.ab_condition || {};
+      const cells = [
+        `${c.cm360} cm/360${c.valorant_sens != null ? `（VALORANT ${c.valorant_sens}）` : ""}`,
+        `${c.delta_pct > 0 ? "+" : ""}${c.delta_pct}%`,
+        c.priority === "primary" ? "優先" : "探索",
+        c.reason || "",
+        c.expected_change || "",
+        `${ab.order || ""} / シナリオ: ${(ab.scenarios || []).join(", ") || "-"} / 条件ごと${ab.min_runs_per_condition ?? "-"}ラン以上・${ab.min_days ?? "-"}日以上。${ab.judge || ""}`,
+      ];
+      cells.forEach((v) => {
+        const td = document.createElement("td");
+        td.textContent = String(v);
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    wrap.appendChild(table);
+  }
+  const history = sc.history || [];
+  if (history.length) {
+    const caption = document.createElement("div");
+    caption.className = "muted-text";
+    caption.textContent =
+      "感度履歴（観察値・交絡あり）: " +
+      history.map((h) =>
+        `${h.cm360} cm/360（現在比${h.delta_pct_vs_current > 0 ? "+" : ""}${h.delta_pct_vs_current}%、${h.day_count}日・${h.run_count}ラン` +
+        (h.adjusted_diff_pct != null
+          ? `、シナリオ調整済み ${h.adjusted_diff_pct > 0 ? "+" : ""}${h.adjusted_diff_pct}%` +
+            (h.adjusted_ci95_pct ? ` [${h.adjusted_ci95_pct[0]}, ${h.adjusted_ci95_pct[1]}]` : "")
+          : "、比較データ不足") +
+        "）"
+      ).join(" / ");
+    wrap.appendChild(caption);
+  }
 }
 
 function renderVrf(vrf) {

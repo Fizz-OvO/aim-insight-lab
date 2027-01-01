@@ -39,6 +39,7 @@ from aim_analyzer.analysis.insights import (
 from aim_analyzer.analysis.benchmark import compute_benchmarks, load_benchmark_tables
 from aim_analyzer.analysis.pad_usage import compute_pad_usage
 from aim_analyzer.analysis.progress import compute_progress
+from aim_analyzer.analysis.sensitivity_candidates import compute_sensitivity_candidates
 from aim_analyzer.analysis.vrf import (
     build_parser_argv,
     compute_vrf,
@@ -675,6 +676,11 @@ def get_dashboard(
             pad_width_cm=load_settings().get("pad_width_cm") or None,
             pad_height_cm=load_settings().get("pad_height_cm") or None,
             cm_per_360=load_settings().get("default_cm_per_360"),
+        ),
+        "sensitivity_candidates": compute_sensitivity_candidates(
+            all_runs_global,
+            all_events_global,
+            default_dpi=load_settings().get("default_dpi"),
         ),
         "vrf": compute_vrf(load_settings(), DATA_DIR),
         "handcam_status": handcam.get_status(),
