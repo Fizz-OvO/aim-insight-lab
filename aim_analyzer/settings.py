@@ -86,6 +86,10 @@ def load_settings() -> dict[str, Any]:
     # マウスパッド実寸（cm）。0は未設定（使用域のcm換算に使う）
     data.setdefault("pad_width_cm", 0)
     data.setdefault("pad_height_cm", 0)
+    # .vrf連携: フォルダ・外部パーサーコマンド・本人subject（UUID）
+    data.setdefault("vrf_dir", "")
+    data.setdefault("vrf_parser_command", "")
+    data.setdefault("vrf_subject", "")
     return data
 
 

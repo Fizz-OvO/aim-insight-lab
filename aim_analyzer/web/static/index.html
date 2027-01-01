@@ -215,6 +215,19 @@
         <div id="padUsageDetail" class="muted-text" style="margin-top:8px;"></div>
       </section>
 
+      <!-- .vrf連携（外部パーサー別プロセス・キャッシュ表示） -->
+      <section class="card">
+        <div class="card-header">
+          <h2>VALORANT .vrf連携（本人スタッツ）</h2>
+          <span class="badge badge-info">外部パーサー・subject照合</span>
+        </div>
+        <div id="vrfInsight" class="insight-banner">-</div>
+        <div class="btn-row" style="margin: 8px 0;">
+          <button id="btnVrfImport" class="btn btn-primary btn-sm">.vrfを取り込む</button>
+        </div>
+        <div id="vrfTableWrap" class="table-wrap"></div>
+      </section>
+
       <!-- 種別連動 9指標サマリー（主要上段＋副次折りたたみ） -->
       <section class="card">
         <div class="card-header">
@@ -611,6 +624,18 @@
               <input id="cfgPadHeightCm" type="number" step="0.5" min="0" class="text-input" value="0" />
             </label>
           </div>
+          <label>
+            .vrfフォルダ
+            <input id="cfgVrfDir" type="text" class="text-input" placeholder="%LOCALAPPDATA%\VALORANT\Saved\Demos" />
+          </label>
+          <label>
+            .vrf外部パーサーコマンド（{input} と {output} 必須）
+            <input id="cfgVrfParser" type="text" class="text-input" placeholder="dotnet CliReader.dll export {input} -o {output} -p default" />
+          </label>
+          <label>
+            本人subject（UUID）
+            <input id="cfgVrfSubject" type="password" class="text-input" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" autocomplete="off" />
+          </label>
           <button id="btnSaveAppSettings" class="btn btn-primary btn-sm">計測設定を保存</button>
         </div>
       </div>

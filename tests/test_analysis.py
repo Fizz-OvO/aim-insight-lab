@@ -1501,5 +1501,222 @@ class TestAimAnalyzer(unittest.TestCase):
         self.assertFalse(compute_pad_usage(bad)["ready"])
 
 
+    def test_vrf_summary_import_and_isolation(self) -> None:
+        import json as _json
+        import subprocess as _sp
+
+        from aim_analyzer.analysis.vrf import (
+            aggregate_matches,
+            build_parser_argv,
+            compute_vrf,
+            import_vrf_folder,
+            parse_header,
+            summarize_match,
+        )
+
+        subject = "11111111-2222-3333-4444-555555555555"
+        other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        header = parse_header(
+            b'xx /Game/Maps/Triad/ yy +Ares-Core+release-13.10 '
+            b'{"playerLoadouts":[{"subject":"' + subject.encode() +
+            b'","characterId":"add6443a-41bd-e414-f6ad-e58d267f4e95"},'
+            b'{"subject":"' + other.encode() +
+            b'","characterId":"8e253930-4c05-31dd-1b6c-968525494517"}]}'
+        )
+        self.assertEqual(header["map_name"], "Haven")
+        self.assertEqual(header["loadouts"][0]["agent"], "Jett")
+
+        def ps_event(guid, subj, tier=20):
+            return {"type": "export_group_received", "actor_net_guid": guid,
+                    "export_group_path": "BombPlayerState",
+                    "payload": {"Subject": subj, "CompetitiveTier": tier}}
+
+        def char_event(char, ps):
+            return {"type": "export_group_received", "kind": "actor",
+                    "actor_net_guid": char, "class_path": "Foo_PC",
+                    "export_group_path": "x", "payload": {"PlayerState": {"net_guid": ps}}}
+
+        events = [
+            ps_event(10, subject), ps_event(20, other),
+            char_event(100, 10), char_event(200, 20),
+            # チーム判定（CombatReport Interactions）
+            {"type": "export_group_received", "outer_net_guid": 999,
+             "export_group_path": "Bomb_CombatReportComponent",
+             "payload": {"Rounds": {"Updates": [{"Index": 0, "Reports": {"Updates": [
+                 {"Index": 0, "Interactions": {"Updates": [
+                     {"Index": 0, "Subject": subject, "Team": "Blue"},
+                     {"Index": 1, "Subject": other, "Team": "Red"},
+                 ]}}]}}]}}},
+            # スコア Blue 2 - Red 1
+            {"type": "export_group_received", "export_group_path": "BombGameState",
+             "payload": {"RoundResults": {"Updates": [
+                 {"RoundNumber": 1, "WinningTeam": "Blue"},
+                 {"RoundNumber": 2, "WinningTeam": "Blue"},
+                 {"RoundNumber": 3, "WinningTeam": "Red"},
+             ]}}},
+            # 射撃2発（銃）+ アビリティ1発は除外
+            {"type": "valorant_shot_received", "time_ms": 1000,
+             "shot": {"firing_player_state": {"net_guid": 10},
+                      "equippable": {"category": "rifle", "name": "Vandal"}}},
+            {"type": "valorant_shot_received", "time_ms": 2000,
+             "shot": {"firing_player_state": {"net_guid": 10},
+                      "equippable": {"category": "rifle", "name": "Vandal"}}},
+            {"type": "valorant_shot_received", "time_ms": 2100,
+             "shot": {"firing_player_state": {"net_guid": 10},
+                      "equippable": {"category": "ability", "name": "Dash"}}},
+            # ダメージ: ヘッド160 / 胴40（Vandal）
+            {"type": "rpc_received", "time_ms": 1010,
+             "function_name": "MulticastNotifyDamage_Point",
+             "payload": {"DamagerPlayerState": {"net_guid": 10},
+                         "Character": {"net_guid": 200}, "DamageDealt": 160,
+                         "DamageKilledTarget": True,
+                         "DamageImpactLocation": {"x": 0, "y": 0, "z": 170},
+                         "DamageIcon": {"path": "/Game/DmgType_AK.DmgType_AK"}}},
+            {"type": "rpc_received", "time_ms": 2010,
+             "function_name": "MulticastNotifyDamage_Point",
+             "payload": {"DamagerPlayerState": {"net_guid": 10},
+                         "Character": {"net_guid": 200}, "DamageDealt": 40,
+                         "DamageKilledTarget": False,
+                         "DamageImpactLocation": {"x": 0, "y": 0, "z": 130},
+                         "DamageIcon": {"path": "/Game/DmgType_AK.DmgType_AK"}}},
+            # キル1（重複RPCは除去）/ デス1
+            {"type": "rpc_received", "time_ms": 1015,
+             "function_name": "MulticastNotifyKilledEnemy",
+             "payload": {"KillerCharacter": {"net_guid": 100},
+                         "KilledCharacter": {"net_guid": 200}}},
+            {"type": "rpc_received", "time_ms": 1060,
+             "function_name": "MulticastNotifyKilledEnemy",
+             "payload": {"KillerCharacter": {"net_guid": 100},
+                         "KilledCharacter": {"net_guid": 200}}},
+            {"type": "rpc_received", "time_ms": 5000,
+             "function_name": "MulticastNotifyKilledEnemy",
+             "payload": {"KillerCharacter": {"net_guid": 200},
+                         "KilledCharacter": {"net_guid": 100}}},
+        ]
+        movement = [
+            {"shooter_character_net_guid": 100, "time_ms": 900,
+             "position": {"x": 0, "y": 0, "z": 100}, "velocity": {"x": 0, "y": 0}},
+            {"shooter_character_net_guid": 100, "time_ms": 1900,
+             "position": {"x": 0, "y": 0, "z": 100}, "velocity": {"x": 300, "y": 0}},
+            {"shooter_character_net_guid": 200, "time_ms": 900,
+             "position": {"x": 500, "y": 0, "z": 100}, "velocity": {"x": 0, "y": 0}},
+            {"shooter_character_net_guid": 200, "time_ms": 1900,
+             "position": {"x": 500, "y": 0, "z": 100}, "velocity": {"x": 0, "y": 0}},
+        ]
+        m = summarize_match(events, movement, header, subject)
+        self.assertEqual(m["status"], "ok")
+        self.assertEqual((m["map_name"], m["agent"], m["result"]), ("Haven", "Jett", "win"))
+        self.assertEqual((m["score_own"], m["score_enemy"]), (2, 1))
+        self.assertEqual((m["kills"], m["deaths"], m["kd"]), (1, 1, 1.0))
+        self.assertEqual(m["shots"], 2)
+        self.assertEqual(m["stop_rate_pct"], 50.0)
+        self.assertEqual((m["hits"], m["head_hits"], m["hs_rate_pct"]), (2, 1, 50.0))
+
+        # subject不一致は集計除外
+        missing = summarize_match(events, movement, header,
+                                  "99999999-8888-7777-6666-555555555555")
+        self.assertEqual(missing["status"], "subject_not_found")
+        agg = aggregate_matches([m, missing])
+        self.assertEqual((agg["match_count"], agg["excluded_count"]), (1, 1))
+        self.assertEqual(agg["by_map"]["Haven"]["kd"], 1.0)
+
+        # パーサーコマンド展開と検証
+        argv = build_parser_argv("dotnet Cli.dll export {input} -o {output}",
+                                 Path("a.vrf"), Path("out"))
+        self.assertEqual(argv, ["dotnet", "Cli.dll", "export", "a.vrf", "-o", "out"])
+        with self.assertRaises(ValueError):
+            build_parser_argv("dotnet Cli.dll export", Path("a.vrf"), Path("out"))
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "demos"
+            cache = Path(td) / "cache"
+            src.mkdir()
+            (src / "match1.vrf").write_bytes(
+                b"/Game/Maps/Triad/ +Ares-Core+release-13.10 "
+                b'{"playerLoadouts":[{"subject":"' + subject.encode() +
+                b'","characterId":"add6443a-41bd-e414-f6ad-e58d267f4e95"}]}'
+            )
+            # 未設定は例外にせず status で返す
+            r = import_vrf_folder(src, cache, "", subject)
+            self.assertEqual(r["status"], "parser_not_configured")
+            r = import_vrf_folder(src, cache, "x {input} {output}", "")
+            self.assertEqual(r["status"], "subject_not_configured")
+
+            def fake_runner(argv, **kw):
+                out = Path(argv[-1])
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "events.ndjson").write_text(
+                    "\n".join(_json.dumps(e) for e in events), encoding="utf-8")
+                (out / "movement.ndjson").write_text(
+                    "\n".join(_json.dumps(e) for e in movement), encoding="utf-8")
+                return _sp.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            r = import_vrf_folder(src, cache, "fake {input} {output}", subject,
+                                  runner=fake_runner)
+            self.assertEqual((r["status"], r["imported"], r["failed"]), ("ok", 1, 0))
+            # 2回目はキャッシュ
+            r = import_vrf_folder(src, cache, "fake {input} {output}", subject,
+                                  runner=fake_runner)
+            self.assertEqual(r["skipped_cached"], 1)
+            # subjectがキャッシュJSONに含まれない
+            cached = list(cache.glob("*.json"))
+            self.assertEqual(len(cached), 1)
+            self.assertNotIn(subject, cached[0].read_text(encoding="utf-8"))
+
+            # パーサー失敗・タイムアウトは隔離される
+            (src / "match2.vrf").write_bytes(b"dummy")
+            def fail_runner(argv, **kw):
+                return _sp.CompletedProcess(argv, 1, stdout="", stderr="boom")
+            r = import_vrf_folder(src, cache, "fake {input} {output}", subject,
+                                  runner=fail_runner)
+            self.assertEqual(r["failed"], 1)
+            def timeout_runner(argv, **kw):
+                raise _sp.TimeoutExpired(argv, kw.get("timeout", 1))
+            r = import_vrf_folder(src, cache, "fake {input} {output}", subject,
+                                  runner=timeout_runner)
+            self.assertEqual(r["failed"], 1)
+
+            # ダッシュボード集計はキャッシュのみ読む
+            data_dir = Path(td) / "data"
+            (data_dir / "vrf").mkdir(parents=True)
+            for p in cache.glob("*.json"):
+                (data_dir / "vrf" / p.name).write_bytes(p.read_bytes())
+            dash = compute_vrf(
+                {"vrf_dir": str(src), "vrf_parser_command": "x {input} {output}",
+                 "vrf_subject": subject},
+                data_dir,
+            )
+            self.assertTrue(all(dash["configured"].values()))
+            self.assertEqual(dash["aggregate"]["match_count"], 1)
+            self.assertEqual(dash["files_found"], 2)
+            # subject変更時は旧キャッシュを読まない
+            dash2 = compute_vrf(
+                {"vrf_dir": str(src), "vrf_parser_command": "x {input} {output}",
+                 "vrf_subject": other},
+                data_dir,
+            )
+            self.assertEqual(dash2["aggregate"]["match_count"], 0)
+
+        # 同一PlayerStateに複数キャラクター（ラウンド切替等）でも全キルを数える
+        events2 = events + [
+            char_event(101, 10),
+            {"type": "rpc_received", "time_ms": 9000,
+             "function_name": "MulticastNotifyKilledEnemy",
+             "payload": {"KillerCharacter": {"net_guid": 101},
+                         "KilledCharacter": {"net_guid": 200}}},
+            # WinningTeam=None の未確定ラウンドは敵スコアに加算しない
+            {"type": "export_group_received", "export_group_path": "BombGameState",
+             "payload": {"RoundResults": {"Updates": [
+                 {"RoundNumber": 4, "WinningTeam": None}]}}},
+        ]
+        m2 = summarize_match(events2, movement, header, subject)
+        self.assertEqual(m2["kills"], 2)
+        self.assertEqual((m2["score_own"], m2["score_enemy"]), (2, 1))
+        # movement欠損時はHS率を0%にせず未算出
+        m3 = summarize_match(events, [], header, subject)
+        self.assertIsNone(m3["hs_rate_pct"])
+        self.assertIsNone(m3["stop_rate_pct"])
+
+
 if __name__ == "__main__":
     unittest.main()

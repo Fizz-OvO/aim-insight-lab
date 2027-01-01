@@ -170,6 +170,7 @@ async function loadDashboard() {
   renderProgress(data.progress);
   renderBenchmarks(data.benchmarks);
   renderPadUsage(data.pad_usage);
+  renderVrf(data.vrf);
   renderSummary(data.summary, data.latest_comparison?.aim_category || "clicking");
   renderGoodVsBad(data.good_vs_bad);
   renderDirectionBias(data.bias_8dir);
@@ -317,6 +318,18 @@ function updateAppSettingsUI(cfg) {
   }
   if (document.activeElement !== $("cfgPadHeightCm")) {
     $("cfgPadHeightCm").value = cfg.pad_height_cm ?? 0;
+  }
+  if (document.activeElement !== $("cfgVrfDir")) {
+    $("cfgVrfDir").value = cfg.vrf_dir || "";
+  }
+  if (document.activeElement !== $("cfgVrfParser")) {
+    $("cfgVrfParser").value = cfg.vrf_parser_command || "";
+  }
+  if (document.activeElement !== $("cfgVrfSubject")) {
+    $("cfgVrfSubject").value = "";
+    $("cfgVrfSubject").placeholder = cfg.vrf_subject_configured
+      ? "設定済み（変更時のみ入力、clearで削除）"
+      : "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx";
   }
 }
 
@@ -837,6 +850,72 @@ function renderBenchmarks(benchmarks) {
     });
     wrap.appendChild(table);
   });
+}
+
+function renderVrf(vrf) {
+  const insight = $("vrfInsight");
+  const wrap = $("vrfTableWrap");
+  if (!insight || !wrap) return;
+  vrf = vrf || {};
+  const cfg = vrf.configured || {};
+  const matches = (vrf.matches || []).filter((m) => m.status === "ok");
+  const agg = vrf.aggregate || {};
+  wrap.innerHTML = "";
+  if (!matches.length) {
+    const missing = [
+      cfg.folder ? null : ".vrfフォルダ",
+      cfg.parser ? null : "外部パーサーコマンド",
+      cfg.subject ? null : "本人subject",
+    ].filter(Boolean);
+    insight.textContent =
+      (missing.length
+        ? `未設定: ${missing.join(" / ")}。${vrf.setup_hint || ""}`
+        : `.vrfファイル ${vrf.files_found ?? 0}件。まだ取り込まれていません。「.vrfを取り込む」を押してください。`) +
+      (agg.excluded_count ? ` subject不一致で除外 ${agg.excluded_count}試合。` : "") +
+      ((vrf.load_errors || []).length ? ` 読み込みエラー: ${vrf.load_errors.join(" / ")}` : "");
+    return;
+  }
+  insight.textContent =
+    `通算 ${agg.match_count}試合 ${agg.wins}勝${agg.losses}敗 / K/D ${agg.kd ?? "-"}（${agg.kills}K/${agg.deaths}D）` +
+    ` / HS率 ${agg.hs_rate_pct != null ? agg.hs_rate_pct + "%" : "-"}（${agg.head_hits}/${agg.hits}ヒット）` +
+    ` / 停止率 ${agg.stop_rate_pct ?? "-"}%（射撃${agg.shots}発）` +
+    (agg.excluded_count ? ` / subject不一致で除外 ${agg.excluded_count}試合` : "") +
+    ((vrf.load_errors || []).length ? ` 読み込みエラー: ${vrf.load_errors.join(" / ")}` : "") +
+    `。${vrf.note || ""}`;
+  const table = document.createElement("table");
+  const thead = document.createElement("thead");
+  const tbody = document.createElement("tbody");
+  const head = document.createElement("tr");
+  ["ファイル", "マップ", "エージェント", "勝敗", "K/D", "HS率", "停止率", "射撃/ヒット"].forEach((h) => {
+    const th = document.createElement("th");
+    th.textContent = h;
+    head.appendChild(th);
+  });
+  thead.appendChild(head);
+  table.appendChild(thead);
+  table.appendChild(tbody);
+  matches.forEach((m) => {
+    const tr = document.createElement("tr");
+    const score = m.score_own != null ? ` ${m.score_own}-${m.score_enemy}` : "";
+    const result = m.result === "win" ? `勝${score}` : m.result === "loss" ? `敗${score}` : m.result === "draw" ? `分${score}` : "未対応";
+    const cells = [
+      m.source_file || m.file || "-",
+      m.map_name || m.map_codename || "不明",
+      m.agent || "-",
+      result,
+      `${m.kills}/${m.deaths} (${m.kd ?? "-"})`,
+      m.hs_rate_pct != null ? `${m.hs_rate_pct}%` : "-",
+      m.stop_rate_pct != null ? `${m.stop_rate_pct}%` : "-",
+      `${m.shots}/${m.hits}`,
+    ];
+    cells.forEach((v) => {
+      const td = document.createElement("td");
+      td.textContent = String(v);
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+  wrap.appendChild(table);
 }
 
 function renderPadUsage(pad) {
@@ -2231,13 +2310,44 @@ window.addEventListener("DOMContentLoaded", () => {
       evxl_profile_url: $("cfgEvxlUrl").value.trim(),
       pad_width_cm: Number($("cfgPadWidthCm").value) || 0,
       pad_height_cm: Number($("cfgPadHeightCm").value) || 0,
+      vrf_dir: $("cfgVrfDir").value.trim(),
+      vrf_parser_command: $("cfgVrfParser").value.trim(),
+      vrf_subject: $("cfgVrfSubject").value.trim(),
     };
     const res = await fetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (res.ok) showLiveToast("計測・正規化設定を保存しました");
+    if (res.ok) {
+      showLiveToast("計測・正規化設定を保存しました");
+      await loadDashboard();
+    } else showLiveToast("設定の保存に失敗しました（形式を確認してください）");
+  });
+
+  // .vrf取り込み（外部パーサー別プロセス。時間がかかる場合がある）
+  $("btnVrfImport").addEventListener("click", async () => {
+    const btn = $("btnVrfImport");
+    btn.disabled = true;
+    btn.textContent = "取り込み中…";
+    try {
+      const res = await fetch("/api/vrf/import", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        showLiveToast(
+          `.vrf取り込み: 新規${data.imported ?? 0} / キャッシュ${data.skipped_cached ?? 0} / 失敗${data.failed ?? 0}` +
+          ((data.errors || []).length ? `（${data.errors[0]}）` : "")
+        );
+      } else {
+        showLiveToast(".vrf取り込みに失敗しました");
+      }
+      await loadDashboard();
+    } catch (e) {
+      showLiveToast(".vrf取り込みで通信エラーが発生しました");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = ".vrfを取り込む";
+    }
   });
 
   // ロガー制御

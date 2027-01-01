@@ -39,6 +39,12 @@ from aim_analyzer.analysis.insights import (
 from aim_analyzer.analysis.benchmark import compute_benchmarks, load_benchmark_tables
 from aim_analyzer.analysis.pad_usage import compute_pad_usage
 from aim_analyzer.analysis.progress import compute_progress
+from aim_analyzer.analysis.vrf import (
+    build_parser_argv,
+    compute_vrf,
+    import_vrf_folder,
+    is_valid_subject,
+)
 from aim_analyzer.analysis.prompt_builder import build_ai_coaching_prompt
 from aim_analyzer.analysis.metrics import build_unified_events
 from aim_analyzer.analysis.phase3 import (
@@ -69,6 +75,14 @@ from aim_analyzer.parsers.valorant_video import (
 from aim_analyzer.settings import detect_kovaaks_stats_dir, load_settings, save_settings
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def _masked_settings() -> dict[str, Any]:
+    """API返却用設定。vrf_subject は平文で返さず設定済みフラグだけにする。"""
+    data = dict(load_settings())
+    data["vrf_subject_configured"] = is_valid_subject(data.get("vrf_subject"))
+    data["vrf_subject"] = ""
+    return data
 
 app = FastAPI(
     title="AIM自己分析＆好調要因特定ツール",
@@ -292,6 +306,9 @@ class AppSettingsRequest(BaseModel):
     evxl_profile_url: Optional[str] = None
     pad_width_cm: Optional[float] = None
     pad_height_cm: Optional[float] = None
+    vrf_dir: Optional[str] = None
+    vrf_parser_command: Optional[str] = None
+    vrf_subject: Optional[str] = None
 
 
 class MilestoneRequest(BaseModel):
@@ -659,11 +676,12 @@ def get_dashboard(
             pad_height_cm=load_settings().get("pad_height_cm") or None,
             cm_per_360=load_settings().get("default_cm_per_360"),
         ),
+        "vrf": compute_vrf(load_settings(), DATA_DIR),
         "handcam_status": handcam.get_status(),
         "valorant_gap": valorant_gap,
         "milestones": milestones,
         "raw_log_files": raw_log_files,
-        "app_settings": load_settings(),
+        "app_settings": _masked_settings(),
         "scenarios": scenarios,
         "sessions": sessions,
         "recent_events": recent_events,
@@ -1276,7 +1294,7 @@ def api_inspect_valorant_video(payload: VideoInspectRequest) -> dict[str, Any]:
 # ------------------------------------------------------------------
 @app.get("/api/settings")
 def api_get_settings() -> dict[str, Any]:
-    return load_settings()
+    return _masked_settings()
 
 
 @app.post("/api/settings")
@@ -1305,7 +1323,73 @@ def api_update_settings(payload: AppSettingsRequest) -> dict[str, Any]:
             if val < 0 or val > 200:
                 raise HTTPException(status_code=400, detail=f"{key} は0〜200cmで入力してください")
             updates[key] = float(val)
-    return save_settings(updates)
+    if payload.vrf_dir is not None:
+        updates["vrf_dir"] = payload.vrf_dir.strip()
+    if payload.vrf_parser_command is not None:
+        cmd = payload.vrf_parser_command.strip()
+        if cmd:
+            try:
+                build_parser_argv(cmd, Path("input.vrf"), Path("output"))
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"vrf_parser_command が不正です: {exc}",
+                ) from exc
+        updates["vrf_parser_command"] = cmd
+    if payload.vrf_subject is not None:
+        subj = payload.vrf_subject.strip()
+        if subj and not is_valid_subject(subj):
+            raise HTTPException(
+                status_code=400,
+                detail="vrf_subject はUUID形式で入力してください",
+            )
+        # 空送信は既存値を維持（APIでは平文を返さないため）。クリアは "clear"
+        if subj == "clear":
+            updates["vrf_subject"] = ""
+        elif subj:
+            updates["vrf_subject"] = subj
+    save_settings(updates)
+    return _masked_settings()
+
+
+_vrf_import_lock = __import__("threading").Lock()
+
+
+@app.post("/api/vrf/import")
+def api_vrf_import() -> dict[str, Any]:
+    """設定済みフォルダの .vrf を外部パーサー（別プロセス）で取り込む。
+
+    パーサー未設定・失敗でも例外にせず status/errors で返す。
+    """
+    settings = load_settings()
+    source_dir = str(settings.get("vrf_dir") or "").strip()
+    if not source_dir:
+        return {
+            "status": "folder_not_configured",
+            "imported": 0,
+            "skipped_cached": 0,
+            "failed": 0,
+            "files_found": 0,
+            "errors": [".vrfフォルダが未設定です。設定ドロワーで入力してください。"],
+        }
+    if not _vrf_import_lock.acquire(blocking=False):
+        return {
+            "status": "busy",
+            "imported": 0,
+            "skipped_cached": 0,
+            "failed": 0,
+            "files_found": 0,
+            "errors": [".vrf取り込みが実行中です。完了後に再実行してください。"],
+        }
+    try:
+        return import_vrf_folder(
+            Path(source_dir),
+            DATA_DIR / "vrf",
+            str(settings.get("vrf_parser_command") or ""),
+            str(settings.get("vrf_subject") or ""),
+        )
+    finally:
+        _vrf_import_lock.release()
 
 
 @app.get("/api/logger/status")
