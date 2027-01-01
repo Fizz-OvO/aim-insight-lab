@@ -1310,6 +1310,33 @@ class TestAimAnalyzer(unittest.TestCase):
         result2 = compute_progress(slowing)
         self.assertEqual(result2["rows"][0]["status"], "slowing")
 
+    def test_progress_noise_is_hold_and_day_aggregation(self) -> None:
+        import random as _random
+
+        rng = _random.Random(42)
+        base_ms = 1_767_225_600_000
+        day_ms = 86_400_000
+        # 弱い上昇(週+1%) + 大きな日次ノイズ(±15%) → 断定しない（判定保留）
+        noisy = []
+        for d in range(12):
+            level = 100.0 * (1.01 ** (d * 2 / 7.0)) * (1.0 + rng.uniform(-0.15, 0.15))
+            noisy.append({"scenario": "noisy", "started_at_ms": base_ms + d * 2 * day_ms, "score": level})
+        row = compute_progress(noisy)["rows"][0]
+        self.assertEqual(row["status"], "hold")
+        lo, hi = row["ci95_pct_per_week"]
+        self.assertLess(lo, 0.0)
+        self.assertGreater(hi, 0.5)
+
+        # 1日に大量ランがあっても日単位集約のため day_count は増えない
+        spam = [
+            {"scenario": "spam", "started_at_ms": base_ms + k * 1000, "score": 100.0 + k}
+            for k in range(200)
+        ]
+        row2 = compute_progress(spam)["rows"][0]
+        self.assertEqual(row2["day_count"], 1)
+        self.assertEqual(row2["run_count"], 200)
+        self.assertEqual(row2["status"], "insufficient")
+
     def test_raw_interval_summary(self) -> None:
         stamps = [i * 8000 for i in range(1000)]  # 8ms間隔
         s = summarize_intervals_us(stamps)
