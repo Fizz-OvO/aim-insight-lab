@@ -81,6 +81,8 @@ def load_settings() -> dict[str, Any]:
     data.setdefault("default_cm_per_360", 40.0)
     data.setdefault("default_dpi", 800)
     data.setdefault("smoothing_method", "savgol")
+    # evxlプロフィールURL（リンク表示のみ。スクレイピングはしない）
+    data.setdefault("evxl_profile_url", "")
     return data
 
 

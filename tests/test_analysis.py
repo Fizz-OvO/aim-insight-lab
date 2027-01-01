@@ -29,6 +29,11 @@ from aim_analyzer.analysis.metrics import (
     compute_9_metrics,
     extract_sensitivity_from_run,
 )
+from aim_analyzer.analysis.benchmark import (
+    compute_benchmarks,
+    load_benchmark_tables,
+    validate_table,
+)
 from aim_analyzer.analysis.progress import compute_progress
 from aim_analyzer.parsers.kovaaks import KovaaksParsedRun
 from aim_analyzer.parsers.sensitivity import to_cm360
@@ -1336,6 +1341,104 @@ class TestAimAnalyzer(unittest.TestCase):
         self.assertEqual(row2["day_count"], 1)
         self.assertEqual(row2["run_count"], 200)
         self.assertEqual(row2["status"], "insufficient")
+
+    def test_benchmark_rank_gap_and_validation(self) -> None:
+        base_ms = 1_767_225_600_000
+        day_ms = 86_400_000
+        table, errors = validate_table({
+            "name": "Test Benchmark",
+            "version": "S-test",
+            "source_url": "https://example.invalid/benchmarks",
+            "retrieved_at": "2027-01-01",
+            "ranks": ["Iron", "Bronze", "Silver", "Gold"],
+            "scenarios": {
+                "VT Test Beginner S5": {"category": "Dynamic", "thresholds": [500, 600, 700, 800]},
+                "VT Rare Beginner S5": {"thresholds": [100, 200, 300, 400]},
+            },
+        })
+        self.assertEqual(errors, [])
+        self.assertIsNotNone(table)
+        runs = [
+            {"scenario": "VT Test Beginner S5", "started_at_ms": base_ms + d * day_ms, "score": s}
+            for d, s in enumerate([550.0, 580.0, 620.0, 610.0])
+        ] + [
+            {"scenario": "VT Rare Beginner S5", "started_at_ms": base_ms, "score": 999.0},
+            # 完全一致しない名前はマッチしない
+            {"scenario": "VT Test Beginner", "started_at_ms": base_ms, "score": 9999.0},
+            {"scenario": "VT Test Beginner S5", "started_at_ms": base_ms, "score": float("nan")},
+        ]
+        result = compute_benchmarks(runs, [table])
+        rows = {r["scenario"]: r for r in result["tables"][0]["rows"]}
+        row = rows["VT Test Beginner S5"]
+        self.assertEqual(row["status"], "ranked")
+        self.assertEqual(row["rank"], "Bronze")
+        self.assertEqual(row["next_rank"], "Silver")
+        self.assertAlmostEqual(row["gap_pct"], (700 - 620) / 620 * 100, places=1)
+        self.assertEqual(row["run_count"], 4)
+        self.assertEqual(row["personal_best"], 620.0)
+        # 1ランだけではPBが高くても判定しない
+        self.assertEqual(rows["VT Rare Beginner S5"]["status"], "insufficient")
+        self.assertIsNone(rows["VT Rare Beginner S5"]["rank"])
+
+        # 最高ランク到達とランク外
+        top = compute_benchmarks(
+            [{"scenario": "VT Test Beginner S5", "started_at_ms": base_ms + d, "score": 900.0} for d in range(3)]
+            + [{"scenario": "VT Rare Beginner S5", "started_at_ms": base_ms + d, "score": 50.0} for d in range(3)],
+            [table],
+        )["tables"][0]["rows"]
+        by_name = {r["scenario"]: r for r in top}
+        self.assertEqual(by_name["VT Test Beginner S5"]["rank"], "Gold")
+        self.assertIsNone(by_name["VT Test Beginner S5"]["next_rank"])
+        self.assertIsNone(by_name["VT Rare Beginner S5"]["rank"])
+        self.assertEqual(by_name["VT Rare Beginner S5"]["next_rank"], "Iron")
+        # セット全体は最低シナリオ基準（この場合はランク外、次はIron）
+        overall = compute_benchmarks(
+            [{"scenario": "VT Test Beginner S5", "started_at_ms": base_ms + d, "score": 900.0} for d in range(3)]
+            + [{"scenario": "VT Rare Beginner S5", "started_at_ms": base_ms + d, "score": 50.0} for d in range(3)],
+            [table],
+        )["tables"][0]["overall"]
+        self.assertEqual(overall["label"], "ランク外")
+        self.assertEqual(overall["next_rank"], "Iron")
+        self.assertAlmostEqual(overall["gap_pct"], 100.0)
+        # データ不足シナリオがあると全体も判定しない
+        self.assertEqual(result["tables"][0]["overall"]["status"], "insufficient")
+
+        # PBの丸めで境界を誤判定しない（99.996は100未達）
+        edge_table, _ = validate_table({
+            "name": "Edge", "ranks": ["A", "B"],
+            "scenarios": {"S": {"thresholds": [100, 200]}},
+        })
+        edge = compute_benchmarks(
+            [{"scenario": "S", "started_at_ms": base_ms + d, "score": 99.996} for d in range(3)],
+            [edge_table],
+        )["tables"][0]["rows"][0]
+        self.assertIsNone(edge["rank"])
+        self.assertEqual(edge["gap_pct"], 0.1)
+
+        # 不正な表は弾く（件数不一致・降順・出典なしでも形式は可）
+        bad, bad_errors = validate_table({
+            "name": "Bad", "ranks": ["A", "B"],
+            "scenarios": {"S": {"thresholds": [200, 100]}},
+        })
+        self.assertIsNone(bad)
+        self.assertTrue(bad_errors)
+        bad2, _ = validate_table({"name": "Bad", "ranks": ["A"], "scenarios": {"S": {"thresholds": [1, 2]}}})
+        self.assertIsNone(bad2)
+
+        # ファイル読み込み: 正常1件＋壊れたJSON1件
+        with tempfile.TemporaryDirectory() as td:
+            import json as _json
+
+            Path(td, "ok.json").write_text(_json.dumps({
+                "name": "T", "ranks": ["A"],
+                "scenarios": {"S": {"thresholds": [10]}},
+            }), encoding="utf-8")
+            Path(td, "broken.json").write_text("{not json", encoding="utf-8")
+            tables, load_errors = load_benchmark_tables(Path(td))
+            self.assertEqual(len(tables), 1)
+            self.assertEqual(len(load_errors), 1)
+            tables2, errors2 = load_benchmark_tables(Path(td) / "missing")
+            self.assertEqual((tables2, errors2), ([], []))
 
     def test_raw_interval_summary(self) -> None:
         stamps = [i * 8000 for i in range(1000)]  # 8ms間隔

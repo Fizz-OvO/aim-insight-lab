@@ -36,6 +36,7 @@ from aim_analyzer.analysis.insights import (
     compute_next_play_advice,
     compute_settings_comparison,
 )
+from aim_analyzer.analysis.benchmark import compute_benchmarks, load_benchmark_tables
 from aim_analyzer.analysis.progress import compute_progress
 from aim_analyzer.analysis.prompt_builder import build_ai_coaching_prompt
 from aim_analyzer.analysis.metrics import build_unified_events
@@ -46,7 +47,7 @@ from aim_analyzer.analysis.phase3 import (
     compute_in_run_segments,
     compute_trainer_vs_valorant_gap,
 )
-from aim_analyzer.config import RAW_LOG_DIR, ensure_data_dirs
+from aim_analyzer.config import DATA_DIR, RAW_LOG_DIR, ensure_data_dirs
 from aim_analyzer.db import AimDatabase
 from aim_analyzer.logger.handcam import (
     HANDCAM_LOG_DIR,
@@ -287,6 +288,7 @@ class AppSettingsRequest(BaseModel):
     default_cm_per_360: Optional[float] = None
     default_dpi: Optional[int] = None
     smoothing_method: Optional[str] = None
+    evxl_profile_url: Optional[str] = None
 
 
 class MilestoneRequest(BaseModel):
@@ -634,6 +636,12 @@ def get_dashboard(
         "category_profile": category_profile,
         "daily_heatmap": daily_heatmap,
         "progress": compute_progress(all_runs_global),
+        "benchmarks": {
+            **compute_benchmarks(
+                all_runs_global, *load_benchmark_tables(DATA_DIR / "benchmarks")
+            ),
+            "evxl_profile_url": (lambda u: u if re.fullmatch(r"https://evxl\.app/u/[0-9]{1,20}/?", u or "") else "")(load_settings().get("evxl_profile_url")),
+        },
         "handcam_analytics": compute_handcam_analytics(
             events,
             unit_mode=unit_mode,
@@ -1271,6 +1279,15 @@ def api_update_settings(payload: AppSettingsRequest) -> dict[str, Any]:
         updates["default_dpi"] = int(payload.default_dpi)
     if payload.smoothing_method in ("savgol", "butter"):
         updates["smoothing_method"] = payload.smoothing_method
+    if payload.evxl_profile_url is not None:
+        url = payload.evxl_profile_url.strip()
+        # リンク表示のみ。evxl.app のプロフィールURL形式だけ受け付ける
+        if url and not re.fullmatch(r"https://evxl\.app/u/[0-9]{1,20}/?", url):
+            raise HTTPException(
+                status_code=400,
+                detail="evxl_profile_url は https://evxl.app/u/<SteamID> 形式で入力してください",
+            )
+        updates["evxl_profile_url"] = url
     return save_settings(updates)
 
 

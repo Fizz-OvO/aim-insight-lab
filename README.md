@@ -30,6 +30,10 @@
    - シナリオごとに日単位中央値（log score）の Theil–Sen 傾きと95%区間を出し、成長中／鈍化／停滞疑い／判定保留／データ不足を Deep Dive に表示。判定には10日分・21日以上の期間が必要で、「停滞疑い」は停滞の証明ではありません。
    - 感度は Sens Scale が Valorant 等でも cm/360 に換算します（換算できない場合は既定値で埋めず不明扱い）。
    - Raw Input ログには受信間隔診断用の `t_us`（µs精度）も記録します。間引きの実測は `python scripts/check_raw_interval.py data\raw_logs\raw_XXXX.jsonl` で確認できます（中央値約8msなら間引きの疑い）。
+8. **ベンチマーク比較**（`aim_analyzer/analysis/benchmark.py`）
+   - KovaaK'sシナリオごとに自己ベスト（PB）基準のランク帯、次ランクまであと何%、直近中央値、サンプル数を Deep Dive に表示します。セット全体のランクは最低シナリオ基準で、次ランクまでの%も出します。3ラン未満は判定しません。総合Energy等の公式集計は未対応です。
+   - evxlプロフィールURLを設定ドロワーに保存するとリンク表示できます（スクレイピングはしません）。
+   - 基準表は自動取得・同梱しません（再配布可否が不明なため）。出典を確認した閾値を `data/benchmarks/*.json` に置いてください。形式は `benchmarks/voltaic_s5_5.template.json` をコピーし、`retrieved_at` とシナリオ名（完全一致）・閾値を埋める形です。ティアごとに表を分け（例: Beginnerは Iron〜Gold、Intermediateは Platinum〜Master、Advancedは Grandmaster〜Celestial）、`ranks` と `thresholds` の件数を揃えてください。
 
 ---
 

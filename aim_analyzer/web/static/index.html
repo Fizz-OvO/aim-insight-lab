@@ -194,6 +194,16 @@
         <div id="progressTableWrap" class="table-wrap"></div>
       </section>
 
+      <!-- ベンチマーク比較（基準表は data/benchmarks/*.json） -->
+      <section class="card">
+        <div class="card-header">
+          <h2>ベンチマーク比較（シナリオ別）</h2>
+          <span class="badge badge-info">PB基準・次ランクまでの差</span>
+        </div>
+        <div id="benchmarkInsight" class="insight-banner">-</div>
+        <div id="benchmarkTableWrap" class="table-wrap"></div>
+      </section>
+
       <!-- 種別連動 9指標サマリー（主要上段＋副次折りたたみ） -->
       <section class="card">
         <div class="card-header">
@@ -575,6 +585,10 @@
               <option value="savgol">Savitzky-Golay (9ms / 次数3)</option>
               <option value="butter">Butterworth ゼロ位相 (35Hz)</option>
             </select>
+          </label>
+          <label>
+            evxlプロフィールURL（リンク表示のみ）
+            <input id="cfgEvxlUrl" type="url" class="text-input" placeholder="https://evxl.app/u/7656119..." />
           </label>
           <button id="btnSaveAppSettings" class="btn btn-primary btn-sm">計測設定を保存</button>
         </div>

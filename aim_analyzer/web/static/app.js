@@ -168,6 +168,7 @@ async function loadDashboard() {
   // Tab 2: Deep Dive
   renderDailyHeatmap(data.daily_heatmap);
   renderProgress(data.progress);
+  renderBenchmarks(data.benchmarks);
   renderSummary(data.summary, data.latest_comparison?.aim_category || "clicking");
   renderGoodVsBad(data.good_vs_bad);
   renderDirectionBias(data.bias_8dir);
@@ -307,6 +308,9 @@ function updateAppSettingsUI(cfg) {
     $("cfgDefaultDpi").value = cfg.default_dpi ?? 800;
   }
   $("cfgSmoothing").value = cfg.smoothing_method || "savgol";
+  if (document.activeElement !== $("cfgEvxlUrl")) {
+    $("cfgEvxlUrl").value = cfg.evxl_profile_url || "";
+  }
 }
 
 function updateLoggerUI(status) {
@@ -756,6 +760,76 @@ function renderProgress(progress) {
   });
   wrap.innerHTML = "";
   wrap.appendChild(table);
+}
+
+function renderBenchmarks(benchmarks) {
+  const insight = $("benchmarkInsight");
+  const wrap = $("benchmarkTableWrap");
+  if (!insight || !wrap) return;
+  benchmarks = benchmarks || {};
+  const tables = benchmarks.tables || [];
+  const errors = benchmarks.load_errors || [];
+  wrap.innerHTML = "";
+  if (!tables.length) {
+    insight.textContent =
+      "基準表がまだありません。出典を確認した閾値を data/benchmarks/*.json に置くと、シナリオ別ランクを表示します（形式は benchmarks/voltaic_s5_5.template.json）。" +
+      (benchmarks.evxl_profile_url ? ` evxl: ${benchmarks.evxl_profile_url}` : "") +
+      (errors.length ? ` 読み込みエラー: ${errors.join(" / ")}` : "");
+    return;
+  }
+  insight.textContent =
+    tables.map((t) => {
+      const o = t.overall || {};
+      const overall = o.status === "ranked"
+        ? `全体 ${o.label}${o.next_rank && o.gap_pct != null ? `（次 ${o.next_rank} まであとPB比+${o.gap_pct}%）` : ""}`
+        : "全体 データ不足";
+      return `${t.name}${t.version ? ` (${t.version})` : ""}: ${overall} / ${t.ranked_count}/${t.scenario_count}シナリオ判定`;
+    }).join("　") +
+    (benchmarks.evxl_profile_url ? `　evxl: ${benchmarks.evxl_profile_url}` : "") +
+    `（判定には${benchmarks.criteria?.min_runs ?? 3}ラン以上必要）。` +
+    (benchmarks.note || "") +
+    (errors.length ? ` 読み込みエラー: ${errors.join(" / ")}` : "");
+  tables.forEach((t) => {
+    const caption = document.createElement("div");
+    caption.className = "muted-text";
+    caption.textContent =
+      `${t.name}${t.version ? ` (${t.version})` : ""}` +
+      (t.source_url ? ` 出典: ${t.source_url}` : "") +
+      (t.retrieved_at ? ` 取得: ${t.retrieved_at}` : "");
+    wrap.appendChild(caption);
+    const table = document.createElement("table");
+    const thead = document.createElement("thead");
+    const tbody = document.createElement("tbody");
+    const head = document.createElement("tr");
+    ["シナリオ", "ランク", "PB", "直近中央値", "次ランク", "あと（PB比）", "データ", "根拠"].forEach((h) => {
+      const th = document.createElement("th");
+      th.textContent = h;
+      head.appendChild(th);
+    });
+    thead.appendChild(head);
+    table.appendChild(thead);
+    table.appendChild(tbody);
+    (t.rows || []).forEach((r) => {
+      const tr = document.createElement("tr");
+      const cells = [
+        r.category ? `${r.scenario}（${r.category}）` : r.scenario,
+        r.label,
+        r.personal_best ?? "-",
+        r.recent_median_score ?? "-",
+        r.next_rank ? `${r.next_rank} (${r.next_threshold})` : "-",
+        r.gap_pct != null ? `+${r.gap_pct}%` : "-",
+        `${r.day_count}日 / ${r.run_count}ラン${r.pb_day ? ` / PB ${r.pb_day}` : ""}`,
+        r.explanation || "",
+      ];
+      cells.forEach((v) => {
+        const td = document.createElement("td");
+        td.textContent = String(v);
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    wrap.appendChild(table);
+  });
 }
 
 function renderSummary(summary, aimCategory) {
@@ -2079,6 +2153,7 @@ window.addEventListener("DOMContentLoaded", () => {
       default_cm_per_360: Number($("cfgDefaultCm").value) || 40.0,
       default_dpi: Number($("cfgDefaultDpi").value) || 800,
       smoothing_method: $("cfgSmoothing").value,
+      evxl_profile_url: $("cfgEvxlUrl").value.trim(),
     };
     const res = await fetch("/api/settings", {
       method: "POST",
