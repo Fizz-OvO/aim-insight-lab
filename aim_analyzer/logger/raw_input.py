@@ -121,7 +121,8 @@ if sys.platform == "win32":
 class RawInputLogger:
     """
     Windows Raw Input API を用いて、マウス移動(dx, dy)・クリック・主要キー入力を
-    ミリ秒精度でJSONLファイルへ非同期記録する軽量ロガー。
+    JSONLファイルへ非同期記録する軽量ロガー。時刻は互換用の t（エポックms）に加え、
+    受信間隔診断用の t_us（エポックµs）も記録する。
     """
 
     def __init__(
@@ -170,6 +171,12 @@ class RawInputLogger:
         """単調増加クロックに基づく高精度エポックミリ秒を返す。"""
         elapsed_ms = (time.perf_counter_ns() - self._start_perf_ns) // 1_000_000
         return self._start_epoch_ms + elapsed_ms
+
+    def _now_pair(self) -> tuple[int, int]:
+        """(エポックms, エポックµs) を同じ単調クロック読み取りから返す。"""
+        elapsed_us = (time.perf_counter_ns() - self._start_perf_ns) // 1_000
+        epoch_us = self._start_epoch_ms * 1_000 + elapsed_us
+        return epoch_us // 1_000, epoch_us
 
     def _append_record(self, record: dict[str, Any]) -> None:
         with self._buffer_lock:
@@ -378,7 +385,7 @@ class RawInputLogger:
             return
 
         raw = ctypes.cast(buf, ctypes.POINTER(RAWINPUT)).contents
-        ts = self._now_ms()
+        ts, ts_us = self._now_pair()
 
         if raw.header.dwType == RIM_TYPEMOUSE:
             mouse = raw.data.mouse
@@ -387,16 +394,16 @@ class RawInputLogger:
             bflags = int(mouse.buttons.usButtonFlags)
 
             if dx != 0 or dy != 0:
-                self._append_record({"t": ts, "type": "move", "dx": dx, "dy": dy})
+                self._append_record({"t": ts, "t_us": ts_us, "type": "move", "dx": dx, "dy": dy})
 
             if bflags & RI_MOUSE_LEFT_BUTTON_DOWN:
-                self._append_record({"t": ts, "type": "click", "btn": "left", "state": "down"})
+                self._append_record({"t": ts, "t_us": ts_us, "type": "click", "btn": "left", "state": "down"})
             if bflags & RI_MOUSE_LEFT_BUTTON_UP:
-                self._append_record({"t": ts, "type": "click", "btn": "left", "state": "up"})
+                self._append_record({"t": ts, "t_us": ts_us, "type": "click", "btn": "left", "state": "up"})
             if bflags & RI_MOUSE_RIGHT_BUTTON_DOWN:
-                self._append_record({"t": ts, "type": "click", "btn": "right", "state": "down"})
+                self._append_record({"t": ts, "t_us": ts_us, "type": "click", "btn": "right", "state": "down"})
             if bflags & RI_MOUSE_RIGHT_BUTTON_UP:
-                self._append_record({"t": ts, "type": "click", "btn": "right", "state": "up"})
+                self._append_record({"t": ts, "t_us": ts_us, "type": "click", "btn": "right", "state": "up"})
 
         elif raw.header.dwType == RIM_TYPEKEYBOARD:
             kb = raw.data.keyboard
@@ -404,7 +411,7 @@ class RawInputLogger:
             key_name = TRACKED_VIRTUAL_KEYS.get(vk)
             if key_name:
                 state = "up" if (kb.Flags & RI_KEY_BREAK) else "down"
-                self._append_record({"t": ts, "type": "key", "key": key_name, "state": state})
+                self._append_record({"t": ts, "t_us": ts_us, "type": "key", "key": key_name, "state": state})
 
 
 __all__ = [

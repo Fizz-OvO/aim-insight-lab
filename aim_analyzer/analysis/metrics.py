@@ -18,6 +18,7 @@ from aim_analyzer.models import (
     UnifiedAimEvent,
 )
 from aim_analyzer.parsers.kovaaks import KovaaksParsedRun
+from aim_analyzer.parsers.sensitivity import has_sensitivity_info, to_cm360
 from aim_analyzer.parsers.valorant_video import infer_movement_context_at_shot
 
 # 8方向セクター名（反時計回り：E=0°, NE=45°, N=90°, ...）
@@ -47,28 +48,29 @@ def extract_sensitivity_from_run(
     default_cm_per_360: Optional[float] = None,
     default_dpi: Optional[int] = None,
 ) -> tuple[Optional[float], Optional[int]]:
-    """KovaaK's CSV のサマリーから cm/360 と DPI を取得する（未取得時は設定既定値）。"""
+    """KovaaK's CSV のサマリーから cm/360 と DPI を取得する。
+
+    Sens Scale が Valorant 等でも cm/360 に換算する。感度情報があるのに
+    換算できない場合は、設定既定値で黙って埋めず None（不明）を返す。
+    感度情報自体がない場合のみ設定既定値を使う。
+    """
     cm_val: Optional[float] = default_cm_per_360
     dpi_val: Optional[int] = default_dpi
     if kovaaks_run and kovaaks_run.summary_raw:
         s = kovaaks_run.summary_raw
-        scale = str(s.get("Sens Scale", "")).lower()
-        hs_str = s.get("Horiz Sens")
-        if hs_str and "cm/360" in scale:
-            try:
-                v = float(hs_str)
-                if v > 0:
-                    cm_val = v
-            except ValueError:
-                pass
         dpi_str = s.get("DPI")
         if dpi_str:
             try:
                 d = int(float(dpi_str))
                 if d > 0:
                     dpi_val = d
-            except ValueError:
+            except (TypeError, ValueError, OverflowError):
                 pass
+        converted = to_cm360(s, default_dpi=dpi_val)
+        if converted is not None:
+            cm_val = converted
+        elif has_sensitivity_info(s):
+            cm_val = None
     return cm_val, dpi_val
 
 

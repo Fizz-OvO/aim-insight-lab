@@ -167,6 +167,7 @@ async function loadDashboard() {
 
   // Tab 2: Deep Dive
   renderDailyHeatmap(data.daily_heatmap);
+  renderProgress(data.progress);
   renderSummary(data.summary, data.latest_comparison?.aim_category || "clicking");
   renderGoodVsBad(data.good_vs_bad);
   renderDirectionBias(data.bias_8dir);
@@ -704,6 +705,59 @@ function renderRecentRuns(runs) {
 // ------------------------------------------------------------------
 // Tab 2: Deep Dive（種別連動9指標・Cohen's d・8/16方向・崩れ・設定別）
 // ------------------------------------------------------------------
+function renderProgress(progress) {
+  const insight = $("progressInsight");
+  const wrap = $("progressTableWrap");
+  if (!insight || !wrap) return;
+  const rows = progress?.rows || [];
+  if (!rows.length) {
+    insight.textContent = "KovaaK'sランがまだありません。CSVを取り込むとシナリオ別に判定します。";
+    wrap.innerHTML = "";
+    return;
+  }
+  const c = progress.counts || {};
+  insight.textContent =
+    `停滞疑い ${c.plateau_suspected || 0}件 / 鈍化 ${c.slowing || 0}件 / 成長中 ${c.growing || 0}件 / 判定保留 ${c.hold || 0}件 / データ不足 ${c.insufficient || 0}件` +
+    (progress.scenario_count > rows.length ? `（全${progress.scenario_count}シナリオ中${rows.length}件表示）` : "") +
+    `（判定には${progress.criteria?.min_days ?? 10}日分・${progress.criteria?.min_span_days ?? 21}日以上必要）。` +
+    (progress.note || "");
+  const table = document.createElement("table");
+  const thead = document.createElement("thead");
+  const tbody = document.createElement("tbody");
+  const head = document.createElement("tr");
+  ["シナリオ", "判定", "傾き（週）", "95%区間", "直近中央値", "データ", "根拠"].forEach((h) => {
+    const th = document.createElement("th");
+    th.textContent = h;
+    head.appendChild(th);
+  });
+  thead.appendChild(head);
+  table.appendChild(thead);
+  table.appendChild(tbody);
+  rows.forEach((r) => {
+    const tr = document.createElement("tr");
+    const fmt = (v) => `${v > 0 ? "+" : ""}${Number(v).toFixed(2)}%`;
+    const slope = r.slope_pct_per_week != null ? fmt(r.slope_pct_per_week) : "-";
+    const ci = r.ci95_pct_per_week ? `[${fmt(r.ci95_pct_per_week[0])}, ${fmt(r.ci95_pct_per_week[1])}]` : "-";
+    const cells = [
+      r.scenario,
+      r.label,
+      slope,
+      ci,
+      r.recent_median_score ?? "-",
+      `${r.day_count}日 / ${r.run_count}ラン / ${r.span_days}日間`,
+      r.explanation || "",
+    ];
+    cells.forEach((v) => {
+      const td = document.createElement("td");
+      td.textContent = String(v);
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+  wrap.innerHTML = "";
+  wrap.appendChild(table);
+}
+
 function renderSummary(summary, aimCategory) {
   $("kpiInline").textContent =
     `ラン: ${summary.run_count ?? 0} ｜ イベント: ${summary.event_count ?? 0} ｜ 命中率: ${summary.hit_rate != null ? summary.hit_rate + "%" : "-"} ｜ 平均TTK: ${summary.avg_ttk_ms != null ? summary.avg_ttk_ms + "ms" : "-"}`;

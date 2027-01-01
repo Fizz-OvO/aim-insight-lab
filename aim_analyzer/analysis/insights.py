@@ -10,6 +10,7 @@ from typing import Any, Optional
 import numpy as np
 
 from aim_analyzer.analysis.factor_finder import METRIC_CATALOG, compute_8dir_bias
+from aim_analyzer.parsers.sensitivity import to_cm360
 
 # カテゴリ別日本語ラベル
 CATEGORY_LABELS: dict[str, str] = {
@@ -697,8 +698,12 @@ def compute_settings_comparison(
             return None
         scale = s.get("Sens Scale", "")
         dpi = s.get("DPI", "")
-        if "cm/360" in scale.lower():
-            return f"{hs} cm/360" + (f" (DPI {dpi})" if dpi else "")
+        cm360 = to_cm360(s)
+        if cm360 is not None:
+            base = f"{cm360:.2f} cm/360"
+            if scale and "cm/360" not in scale.lower() and scale.lower() != "cm360":
+                base += f" ({scale} {hs})"
+            return base + (f" (DPI {dpi})" if dpi else "")
         return f"{hs} {scale}".strip() + (f" (DPI {dpi})" if dpi else "")
 
     def _fov_label(s: dict[str, str]) -> Optional[str]:

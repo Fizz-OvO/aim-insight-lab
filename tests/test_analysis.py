@@ -24,7 +24,15 @@ from aim_analyzer.analysis.insights import (
     compute_next_play_advice,
     compute_settings_comparison,
 )
-from aim_analyzer.analysis.metrics import angle_to_sector_8, compute_9_metrics
+from aim_analyzer.analysis.metrics import (
+    angle_to_sector_8,
+    compute_9_metrics,
+    extract_sensitivity_from_run,
+)
+from aim_analyzer.analysis.progress import compute_progress
+from aim_analyzer.parsers.kovaaks import KovaaksParsedRun
+from aim_analyzer.parsers.sensitivity import to_cm360
+from scripts.check_raw_interval import summarize_intervals_us
 from aim_analyzer.analysis.segmentation import segment_raw_input
 from aim_analyzer.db import AimDatabase
 from aim_analyzer.parsers.kovaaks import parse_kovaaks_csv
@@ -1230,6 +1238,83 @@ class TestAimAnalyzer(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("ls.skipped_failed", app_js)
         self.assertIn("ls.retry_pending", app_js)
+
+    def test_sensitivity_conversion_and_unknown_scale(self) -> None:
+        # Valorant 0.25 / 800DPI = 65.3cm/360
+        cm = to_cm360({"Horiz Sens": "0.25", "Sens Scale": "Valorant", "DPI": "800"})
+        self.assertAlmostEqual(cm or 0.0, 65.31, places=1)
+        self.assertAlmostEqual(
+            to_cm360({"Horiz Sens": "40", "Sens Scale": "cm/360"}) or 0.0, 40.0
+        )
+        self.assertIsNone(
+            to_cm360({"Horiz Sens": "1.0", "Sens Scale": "UnknownGame", "DPI": "800"})
+        )
+        # 感度情報があるのに換算できない場合は既定値で埋めない
+        run = KovaaksParsedRun(
+            run_id="r1", scenario="s", started_at_ms=0, duration_sec=60.0,
+            score=100.0, kills=0, accuracy=None, avg_ttk_ms=None, csv_path="",
+            summary_raw={"Horiz Sens": "1.0", "Sens Scale": "UnknownGame", "DPI": "800"},
+        )
+        cm_val, dpi_val = extract_sensitivity_from_run(
+            run, default_cm_per_360=40.0, default_dpi=800
+        )
+        self.assertIsNone(cm_val)
+        self.assertEqual(dpi_val, 800)
+        # 感度情報がなければ既定値
+        run.summary_raw = {}
+        cm_val, _ = extract_sensitivity_from_run(run, default_cm_per_360=40.0)
+        self.assertEqual(cm_val, 40.0)
+
+    def test_progress_plateau_detection(self) -> None:
+        import math as _math
+
+        base_ms = 1_767_225_600_000  # 2026-01-01 JST付近
+        day_ms = 86_400_000
+
+        def make(scenario, scores_by_day):
+            runs = []
+            for d, score in enumerate(scores_by_day):
+                for k in range(3):
+                    runs.append({
+                        "scenario": scenario,
+                        "started_at_ms": base_ms + d * 2 * day_ms + k * 600_000,
+                        "score": score * (1.0 + 0.005 * ((k % 3) - 1)),
+                    })
+            return runs
+
+        # 週+2%で成長（2日おき15日分=28日間）
+        growing = make("growing", [100.0 * _math.exp(0.02 * (d * 2) / 7.0) for d in range(15)])
+        # 横ばい
+        flat = make("flat", [100.0 + (0.3 if d % 2 else -0.3) for d in range(15)])
+        # データ不足
+        few = make("few", [100.0, 101.0, 102.0])
+        result = compute_progress(growing + flat + few)
+        by_name = {r["scenario"]: r for r in result["rows"]}
+        self.assertEqual(by_name["growing"]["status"], "growing")
+        self.assertEqual(by_name["flat"]["status"], "plateau_suspected")
+        self.assertEqual(by_name["few"]["status"], "insufficient")
+        self.assertEqual(by_name["growing"]["day_count"], 15)
+        self.assertEqual(by_name["growing"]["run_count"], 45)
+        self.assertIsNotNone(by_name["flat"]["ci95_pct_per_week"])
+
+        # 前半に伸びて後半横ばい → 鈍化（成長中に吸い込まれない）
+        slowing_scores = [
+            100.0 * _math.exp(0.04 * (d * 2) / 7.0) if d < 8
+            else 100.0 * _math.exp(0.04 * 14 / 7.0)
+            for d in range(16)
+        ]
+        slowing = make("slowing", slowing_scores)
+        # NaN/Inf スコアは無視される
+        slowing.append({"scenario": "slowing", "started_at_ms": base_ms, "score": float("nan")})
+        slowing.append({"scenario": "slowing", "started_at_ms": base_ms, "score": float("inf")})
+        result2 = compute_progress(slowing)
+        self.assertEqual(result2["rows"][0]["status"], "slowing")
+
+    def test_raw_interval_summary(self) -> None:
+        stamps = [i * 8000 for i in range(1000)]  # 8ms間隔
+        s = summarize_intervals_us(stamps)
+        self.assertAlmostEqual(s["median_ms"], 8.0)
+        self.assertAlmostEqual(s["ge_7ms_ratio"], 1.0)
 
 
 if __name__ == "__main__":

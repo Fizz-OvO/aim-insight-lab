@@ -26,6 +26,10 @@
 6. **Phase 3 拡張機能 ＆ AI相談エクスポート**
    - ラン内3分割（序盤/中盤/終盤）、30分自動セッション区切り、デバイス変更マイルストーン縦線表示、VALORANT WASD×射撃／CTRL 同期ズレ解析＆バースト前後3秒クリップ抽出。
    - 外部AIへそのまま渡せる分析プロンプト自動生成と生ログ込み JSON / CSV エクスポート機能を搭載。
+7. **伸び悩み検知**（`aim_analyzer/analysis/progress.py`）
+   - シナリオごとに日単位中央値（log score）の Theil–Sen 傾きと95%区間を出し、成長中／鈍化／停滞疑い／判定保留／データ不足を Deep Dive に表示。判定には10日分・21日以上の期間が必要で、「停滞疑い」は停滞の証明ではありません。
+   - 感度は Sens Scale が Valorant 等でも cm/360 に換算します（換算できない場合は既定値で埋めず不明扱い）。
+   - Raw Input ログには受信間隔診断用の `t_us`（µs精度）も記録します。間引きの実測は `python scripts/check_raw_interval.py data\raw_logs\raw_XXXX.jsonl` で確認できます（中央値約8msなら間引きの疑い）。
 
 ---
 

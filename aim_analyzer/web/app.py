@@ -36,6 +36,7 @@ from aim_analyzer.analysis.insights import (
     compute_next_play_advice,
     compute_settings_comparison,
 )
+from aim_analyzer.analysis.progress import compute_progress
 from aim_analyzer.analysis.prompt_builder import build_ai_coaching_prompt
 from aim_analyzer.analysis.metrics import build_unified_events
 from aim_analyzer.analysis.phase3 import (
@@ -632,6 +633,7 @@ def get_dashboard(
         "auto_sessions": auto_sessions,
         "category_profile": category_profile,
         "daily_heatmap": daily_heatmap,
+        "progress": compute_progress(all_runs_global),
         "handcam_analytics": compute_handcam_analytics(
             events,
             unit_mode=unit_mode,
