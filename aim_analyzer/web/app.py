@@ -37,6 +37,7 @@ from aim_analyzer.analysis.insights import (
     compute_settings_comparison,
 )
 from aim_analyzer.analysis.benchmark import compute_benchmarks, load_benchmark_tables
+from aim_analyzer.analysis.pad_usage import compute_pad_usage
 from aim_analyzer.analysis.progress import compute_progress
 from aim_analyzer.analysis.prompt_builder import build_ai_coaching_prompt
 from aim_analyzer.analysis.metrics import build_unified_events
@@ -289,6 +290,8 @@ class AppSettingsRequest(BaseModel):
     default_dpi: Optional[int] = None
     smoothing_method: Optional[str] = None
     evxl_profile_url: Optional[str] = None
+    pad_width_cm: Optional[float] = None
+    pad_height_cm: Optional[float] = None
 
 
 class MilestoneRequest(BaseModel):
@@ -647,6 +650,14 @@ def get_dashboard(
             unit_mode=unit_mode,
             pad_roi=handcam.get_status().get("pad_roi"),
             orientation_deg=int(handcam.get_status().get("orientation_deg") or 0),
+        ),
+        "pad_usage": compute_pad_usage(
+            events,
+            pad_roi=handcam.get_status().get("pad_roi"),
+            orientation_deg=int(handcam.get_status().get("orientation_deg") or 0),
+            pad_width_cm=load_settings().get("pad_width_cm") or None,
+            pad_height_cm=load_settings().get("pad_height_cm") or None,
+            cm_per_360=load_settings().get("default_cm_per_360"),
         ),
         "handcam_status": handcam.get_status(),
         "valorant_gap": valorant_gap,
@@ -1288,6 +1299,12 @@ def api_update_settings(payload: AppSettingsRequest) -> dict[str, Any]:
                 detail="evxl_profile_url は https://evxl.app/u/<SteamID> 形式で入力してください",
             )
         updates["evxl_profile_url"] = url
+    for key in ("pad_width_cm", "pad_height_cm"):
+        val = getattr(payload, key)
+        if val is not None:
+            if val < 0 or val > 200:
+                raise HTTPException(status_code=400, detail=f"{key} は0〜200cmで入力してください")
+            updates[key] = float(val)
     return save_settings(updates)
 
 

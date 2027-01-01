@@ -169,6 +169,7 @@ async function loadDashboard() {
   renderDailyHeatmap(data.daily_heatmap);
   renderProgress(data.progress);
   renderBenchmarks(data.benchmarks);
+  renderPadUsage(data.pad_usage);
   renderSummary(data.summary, data.latest_comparison?.aim_category || "clicking");
   renderGoodVsBad(data.good_vs_bad);
   renderDirectionBias(data.bias_8dir);
@@ -310,6 +311,12 @@ function updateAppSettingsUI(cfg) {
   $("cfgSmoothing").value = cfg.smoothing_method || "savgol";
   if (document.activeElement !== $("cfgEvxlUrl")) {
     $("cfgEvxlUrl").value = cfg.evxl_profile_url || "";
+  }
+  if (document.activeElement !== $("cfgPadWidthCm")) {
+    $("cfgPadWidthCm").value = cfg.pad_width_cm ?? 0;
+  }
+  if (document.activeElement !== $("cfgPadHeightCm")) {
+    $("cfgPadHeightCm").value = cfg.pad_height_cm ?? 0;
   }
 }
 
@@ -830,6 +837,74 @@ function renderBenchmarks(benchmarks) {
     });
     wrap.appendChild(table);
   });
+}
+
+function renderPadUsage(pad) {
+  const insight = $("padUsageInsight");
+  const grid = $("padUsageGrid");
+  const detail = $("padUsageDetail");
+  if (!insight || !grid || !detail) return;
+  grid.innerHTML = "";
+  detail.textContent = "";
+  pad = pad || {};
+  if (!pad.ready) {
+    insight.textContent =
+      `データ不足: handcam射撃位置が${pad.event_count ?? 0}件（判定には${pad.criteria?.min_events ?? 30}件以上必要）。` +
+      "HandCamを有効にして記録すると使用域を表示します。";
+    return;
+  }
+  const er = pad.effective_range || {};
+  const bias = pad.bias_pct || {};
+  const edge = pad.edge_share_pct || {};
+  const guide = pad.sensitivity_guide || {};
+  const cmText = er.width_cm != null ? `（横${er.width_cm}cm × 縦${er.height_cm ?? "-"}cm）` : "（パッド実寸未設定のため%のみ）";
+  insight.textContent =
+    `実効使用域 横${er.width_pct}% × 縦${er.height_pct}% ${cmText} / ` +
+    `偏り 横${bias.x > 0 ? "右" : "左"}${Math.abs(bias.x ?? 0)}%・縦${bias.y > 0 ? "手前" : "奥"}${Math.abs(bias.y ?? 0)}% / ` +
+    `端（外周10%）${edge.any}% / カバー率${pad.coverage_pct}% / ${pad.event_count}イベント` +
+    (pad.out_of_roi_pct > 0 ? ` / ROI外${pad.out_of_roi_pct}%（ROI設定ズレの可能性）` : "");
+  const cells = pad.grid?.cells || [];
+  const maxShare = Math.max(...cells.map((c) => c.share_pct), 0.1);
+  const byKey = new Map(cells.map((c) => [`${c.gx},${c.gy}`, c]));
+  for (let gy = 0; gy < (pad.grid?.h ?? 8); gy++) {
+    for (let gx = 0; gx < (pad.grid?.w ?? 10); gx++) {
+      const c = byKey.get(`${gx},${gy}`);
+      const div = document.createElement("div");
+      const ratio = c ? c.share_pct / maxShare : 0;
+      div.style.cssText =
+        "aspect-ratio:1;border-radius:3px;display:flex;align-items:center;justify-content:center;" +
+        `font-size:0.62rem;background:rgba(88,166,255,${(0.06 + ratio * 0.85).toFixed(2)});`;
+      div.textContent = c && c.share_pct >= 1 ? `${c.share_pct}` : "";
+      div.title = c ? `${c.count}件 (${c.share_pct}%)` : "0件";
+      grid.appendChild(div);
+    }
+  }
+  const t = pad.thirds_share_pct || {};
+  let text =
+    `三分割: 左${t.left}% / 中央${t.center_x}% / 右${t.right}%、奥${t.far}% / 中央${t.center_y}% / 手前${t.near}%。` +
+    `端内訳: 左${edge.left}% 右${edge.right}% 奥${edge.far}% 手前${edge.near}%。`;
+  if (guide.need_180_cm != null) {
+    text += ` 感度${guide.cm_per_360}cm/360で180度振り向きに必要な横移動は約${guide.need_180_cm}cm`;
+    if (guide.effective_vs_need_pct != null) {
+      text += `、実効使用域はその${guide.effective_vs_need_pct}%`;
+    }
+    if (guide.pad_vs_need_pct != null) {
+      text += `、パッド全幅は${guide.pad_vs_need_pct}%`;
+    }
+    text += "（目安。リフト前提なら不足でも問題とは限らない）。";
+  } else if (guide.explanation) {
+    text += ` ${guide.explanation}。`;
+  }
+  const dc = pad.day_comparison;
+  if (dc) {
+    text +=
+      ` 日間比較 ${dc.prev_day}→${dc.last_day}: 重心 横${dc.median_x_delta_pct > 0 ? "+" : ""}${dc.median_x_delta_pct}%` +
+      ` 縦${dc.median_y_delta_pct > 0 ? "+" : ""}${dc.median_y_delta_pct}%、` +
+      `実効幅 ${dc.effective_width_pct_delta > 0 ? "+" : ""}${dc.effective_width_pct_delta}pt、` +
+      `端 ${dc.edge_any_share_delta_pct > 0 ? "+" : ""}${dc.edge_any_share_delta_pct}pt。`;
+  }
+  text += ` ${pad.note || ""}`;
+  detail.textContent = text;
 }
 
 function renderSummary(summary, aimCategory) {
@@ -2154,6 +2229,8 @@ window.addEventListener("DOMContentLoaded", () => {
       default_dpi: Number($("cfgDefaultDpi").value) || 800,
       smoothing_method: $("cfgSmoothing").value,
       evxl_profile_url: $("cfgEvxlUrl").value.trim(),
+      pad_width_cm: Number($("cfgPadWidthCm").value) || 0,
+      pad_height_cm: Number($("cfgPadHeightCm").value) || 0,
     };
     const res = await fetch("/api/settings", {
       method: "POST",

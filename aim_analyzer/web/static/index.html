@@ -204,6 +204,17 @@
         <div id="benchmarkTableWrap" class="table-wrap"></div>
       </section>
 
+      <!-- マウスパッド使用域マップ（射撃位置ベース） -->
+      <section class="card">
+        <div class="card-header">
+          <h2>マウスパッド使用域マップ</h2>
+          <span class="badge badge-info">射撃位置ベース・実効幅5–95%</span>
+        </div>
+        <div id="padUsageInsight" class="insight-banner">-</div>
+        <div id="padUsageGrid" style="display:grid;grid-template-columns:repeat(10,1fr);gap:2px;max-width:520px;"></div>
+        <div id="padUsageDetail" class="muted-text" style="margin-top:8px;"></div>
+      </section>
+
       <!-- 種別連動 9指標サマリー（主要上段＋副次折りたたみ） -->
       <section class="card">
         <div class="card-header">
@@ -590,6 +601,16 @@
             evxlプロフィールURL（リンク表示のみ）
             <input id="cfgEvxlUrl" type="url" class="text-input" placeholder="https://evxl.app/u/7656119..." />
           </label>
+          <div class="grid-two" style="gap: 8px;">
+            <label>
+              パッド横幅 cm（0=未設定）
+              <input id="cfgPadWidthCm" type="number" step="0.5" min="0" class="text-input" value="0" />
+            </label>
+            <label>
+              パッド縦幅 cm（0=未設定）
+              <input id="cfgPadHeightCm" type="number" step="0.5" min="0" class="text-input" value="0" />
+            </label>
+          </div>
           <button id="btnSaveAppSettings" class="btn btn-primary btn-sm">計測設定を保存</button>
         </div>
       </div>

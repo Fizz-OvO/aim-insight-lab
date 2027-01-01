@@ -83,6 +83,9 @@ def load_settings() -> dict[str, Any]:
     data.setdefault("smoothing_method", "savgol")
     # evxlプロフィールURL（リンク表示のみ。スクレイピングはしない）
     data.setdefault("evxl_profile_url", "")
+    # マウスパッド実寸（cm）。0は未設定（使用域のcm換算に使う）
+    data.setdefault("pad_width_cm", 0)
+    data.setdefault("pad_height_cm", 0)
     return data
 
 

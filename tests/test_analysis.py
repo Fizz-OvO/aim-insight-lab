@@ -1447,5 +1447,59 @@ class TestAimAnalyzer(unittest.TestCase):
         self.assertAlmostEqual(s["ge_7ms_ratio"], 1.0)
 
 
+    def test_pad_usage_map(self) -> None:
+        from aim_analyzer.analysis.pad_usage import compute_pad_usage
+
+        def ev(x, y, ts=None):
+            e = {"context": {"hand_x": x, "hand_y": y}}
+            if ts is not None:
+                e["timestamp_ms"] = ts
+            return e
+
+        # データ不足
+        few = compute_pad_usage([ev(0.5, 0.5)] * 10)
+        self.assertFalse(few["ready"])
+        self.assertEqual(few["status"], "insufficient")
+
+        # 右・手前に寄った分布（x: 0.6-0.95, y: 0.55-0.9）
+        day1 = 1767225600000  # 2026-01-01 JST 付近
+        events = []
+        for i in range(100):
+            x = 0.6 + 0.35 * (i % 10) / 9.0
+            y = 0.55 + 0.35 * (i // 10) / 9.0
+            events.append(ev(x, y, day1 + i * 1000))
+        # 翌日は中央寄り
+        for i in range(100):
+            x = 0.35 + 0.3 * (i % 10) / 9.0
+            y = 0.35 + 0.3 * (i // 10) / 9.0
+            events.append(ev(x, y, day1 + 86400000 + i * 1000))
+
+        r = compute_pad_usage(
+            events, pad_width_cm=50.0, pad_height_cm=40.0, cm_per_360=65.3
+        )
+        self.assertTrue(r["ready"])
+        self.assertEqual(r["event_count"], 200)
+        self.assertGreater(r["thirds_share_pct"]["right"], r["thirds_share_pct"]["left"])
+        self.assertGreater(r["edge_share_pct"]["right"], 0)
+        self.assertIsNotNone(r["effective_range"]["width_cm"])
+        guide = r["sensitivity_guide"]
+        self.assertAlmostEqual(guide["need_180_cm"], 32.6, places=1)
+        self.assertIsNotNone(guide["effective_vs_need_pct"])
+        self.assertIsNotNone(r["day_comparison"])
+        self.assertLess(r["day_comparison"]["median_x_delta_pct"], 0)
+        # グリッド合計が100%前後
+        total_share = sum(c["share_pct"] for c in r["grid"]["cells"])
+        self.assertAlmostEqual(total_share, 100.0, delta=1.0)
+
+        # 実寸未設定ならcmはNone、感度比較は説明付き
+        r2 = compute_pad_usage(events, cm_per_360=65.3)
+        self.assertIsNone(r2["effective_range"]["width_cm"])
+        self.assertIn("explanation", r2["sensitivity_guide"])
+
+        # 不正座標は除外される
+        bad = [ev(float("nan"), 0.5), ev(None, 0.5), {"context": {}}] * 20
+        self.assertFalse(compute_pad_usage(bad)["ready"])
+
+
 if __name__ == "__main__":
     unittest.main()

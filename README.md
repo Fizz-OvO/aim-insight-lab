@@ -35,6 +35,10 @@
    - evxlプロフィールURLを設定ドロワーに保存するとリンク表示できます（スクレイピングはしません）。
    - 基準表は自動取得・同梱しません（再配布可否が不明なため）。出典を確認した閾値を `data/benchmarks/*.json` に置いてください。形式は `benchmarks/voltaic_s5_5.template.json` をコピーし、`retrieved_at` とシナリオ名（完全一致）・閾値を埋める形です。ティアごとに表を分け（例: Beginnerは Iron〜Gold、Intermediateは Platinum〜Master、Advancedは Grandmaster〜Celestial）、`ranks` と `thresholds` の件数を揃えてください。
 
+9. **マウスパッド使用域マップ**（`aim_analyzer/analysis/pad_usage.py`）
+   - handcam射撃位置（滞在時間ではありません）から、使用率ヒートマップ、実効使用域（5–95パーセンタイル）、左右/奥手前の偏り、端（外周10%）への張り付き率、日間比較を Deep Dive に表示します。30イベント未満は判定しません。
+   - 設定ドロワーでパッド実寸（横・縦cm）を入れると cm 換算し、現在の cm/360 で180度振り向きに必要な横移動量に対する目安も出します（リフト前提なら使用域が狭くても問題とは限りません）。
+
 ---
 
 ## 動作環境
